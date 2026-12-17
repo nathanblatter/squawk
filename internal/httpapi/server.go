@@ -100,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /admin/services/{id}/resources", s.requireAdmin(s.addResource))
 	mux.HandleFunc("PUT /admin/services/{id}/permissions", s.requireAdmin(s.setPermissions))
 	s.userRoutes(mux)
+	s.inviteRoutes(mux)
 	s.orgRoutes(mux)
 	return s.withCommon(mux)
 }

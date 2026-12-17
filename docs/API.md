@@ -189,6 +189,12 @@ at 5 per address and 20 per IP per 15 minutes (`429`).
 | `true` (public, e.g. the games) | creates the account | creates the account | always works |
 | `false` (invite-only, e.g. the personal site) | `403 signup_closed` | sent back to `login_url?error=signup_closed` | always works |
 
+On either kind of pool the app can also let a specific person in with a **passkey invite**
+(`POST /v1/passkey-invites`, below): the app's own admin picks who, Squawk mints a one-time
+link, and the account it creates signs in by passkey under a username the app chose. Tokens for
+these accounts carry `preferred_username`; map that, or the `user.id` returned at mint time, to
+your own record.
+
 An owner-provisioned `google` account is bound to the real Google subject the first time
 that person signs in with a verified matching email; until then it cannot log in. Both
 refusals are audited as `user.signup_denied`.
@@ -211,6 +217,9 @@ refusals are audited as `user.signup_denied`.
 | POST | `/v1/login/owner/finish?challenge=` | body: credential JSON → `{"redirect_to","subject":"owner"}`. `401 passkey_rejected`. The token minted from the code has `sub=owner` and the request's full scope |
 | POST | `/v1/login/passkey/activate/begin` | `{"login_challenge","email"}` → `{"challenge_id","expires_in"}`; mails a code to the **passkey** account created with that address (owner-provisioned, or an app sign-up on a new device). `404 not_found` on an open pool when no such account, `403 signup_closed` on an invite-only one |
 | POST | `/v1/login/passkey/activate/finish?challenge=` | `{"code"}` → `{"challenge_id","options","user"}`: WebAuthn **creation** options (the code also marks the email verified). Run `navigator.credentials.create`, then `POST /v1/users/{user.id}/passkeys/finish?challenge=&name=`, whose `201` carries `redirect_to` because the challenge completes the parked sign-in |
+| POST | `/v1/passkey-invites` | **Passkey invites (magic links).** `{"username","name"?,"roles"?,"ttl_seconds"?}` → `201 {"id","token","expires_at","user"}`. Finds or creates the name-based **passkey** account for `username` (your own handle for the person: no spaces, 64 chars max, unique per service, case-insensitive) and returns a one-time `token` for it. Put the token in a link to your own page and deliver it however you like (text, email, QR); it is shown once and stored only as a hash. Works on open **and** invite-only pools. `name` and `roles` apply only when the account is created; minting again for the same username reaches the same account (re-send, or a second device). `ttl_seconds` 300 to 2592000, default 7 days. `400 invalid_request` for a bad username, role or ttl, or when the username belongs to a password account; `403 account_disabled`; `409 service_not_configured` without `login_url`, `rp_id` and `origins` |
+| POST | `/v1/passkey-invites/redeem` | `{"token","login_challenge"?}` → `{"challenge_id","options","user"}`: WebAuthn **creation** options for the invited account. Run `navigator.credentials.create`, then `POST /v1/users/{user.id}/passkeys/finish?challenge=&name=`. That call spends the invite (not this one, so a cancelled prompt does not burn the link; of two finishes racing on one invite exactly one succeeds), and with a `login_challenge` its `201` carries `redirect_to`: open link, one prompt, signed in. `404 invite_rejected` for an unknown, expired, used or revoked token (counted against the caller's failed-login budget); `404 not_found` for a bad `login_challenge` |
+| DELETE | `/v1/passkey-invites/{id}` | `204`; kills an unused invite by the `id` from the mint. `404 invite_rejected` when there is nothing to revoke |
 | POST | `/v1/login/password` | `{"login_challenge","username","password"}` → `{"redirect_to","user"}`. `401 password_rejected` (unknown name or wrong password, deliberately the same), `400 invalid_request` for an account that uses another method, `403 account_disabled`, `429` after 10 wrong passwords on one username or 20 failures from one IP |
 | POST | `/v1/users/{id}/password` | `{"password"}` or `{"password_hash"}` (bcrypt) → `200 user`; your app's own reset flow. Converts a passkey-upgraded account back to `password` and removes its passkeys. `400` without a username |
 | POST | `/v1/login/email/begin` | `{"login_challenge","email"}` → `{"challenge_id","expires_in":600}`; a code is mailed. `403 signup_closed` for an unknown address on an invite-only pool, `403 account_disabled`, `429` |

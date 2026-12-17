@@ -385,6 +385,12 @@ func (u *Users) BeginRegisterPasskey(ctx context.Context, svc store.Service, use
 // beginRegister builds registration options. authzID, when set, rides on the
 // challenge so a successful registration also completes that sign-in.
 func (u *Users) beginRegister(ctx context.Context, svc store.Service, user store.User, authzID string) (*protocol.CredentialCreation, string, error) {
+	return u.beginRegisterFor(ctx, svc, user, authzID, "")
+}
+
+// beginRegisterFor is beginRegister for a passkey invite: inviteID rides on
+// the challenge and is spent when the registration succeeds.
+func (u *Users) beginRegisterFor(ctx context.Context, svc store.Service, user store.User, authzID, inviteID string) (*protocol.CredentialCreation, string, error) {
 	// A password account may register a passkey: that converts it (see
 	// convertToPasskey), honouring one method for life.
 	if user.Method != MethodPasskey && user.Method != MethodPassword {
@@ -411,7 +417,7 @@ func (u *Users) beginRegister(ctx context.Context, svc store.Service, user store
 	if err != nil {
 		return nil, "", err
 	}
-	id, err := u.saveChallenge(ctx, challengeData{Session: sess, ServiceID: svc.ID, UserID: user.ID, AuthzID: authzID})
+	id, err := u.saveChallenge(ctx, challengeData{Session: sess, ServiceID: svc.ID, UserID: user.ID, AuthzID: authzID, InviteID: inviteID})
 	return opts, id, err
 }
 
@@ -451,6 +457,16 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 	if len(name) > 60 {
 		name = name[:60]
 	}
+	if ch.InviteID != "" {
+		// The link is spent here, before the credential is stored: of two people
+		// racing on one invite, exactly one gets a passkey.
+		inv, err := u.takeInvite(ctx, svc, ch.InviteID)
+		if err != nil || inv.UserID != user.ID {
+			u.audit(ctx, "user.invite.denied", svc.ID, user.ID, "spent or revoked during registration", clientIP(r))
+			return store.UserPasskey{}, "", ErrCeremony
+		}
+		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientIP(r))
+	}
 	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: b64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
 	if err := u.Store.PutUserPasskey(ctx, pk); err != nil {
 		return store.UserPasskey{}, "", err
@@ -462,7 +478,11 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 		}
 	}
 	if ch.AuthzID != "" {
-		u.audit(ctx, "user.login", svc.ID, user.ID, "passkey activation", clientIP(r))
+		how := "passkey activation"
+		if ch.InviteID != "" {
+			how = "passkey invite"
+		}
+		u.audit(ctx, "user.login", svc.ID, user.ID, how, clientIP(r))
 		u.noteLogin(ctx, svc, user, "new passkey", clientIP(r))
 	}
 	pk.Data = nil
@@ -927,10 +947,12 @@ type challengeData struct {
 	UserID    string                `json:"user_id,omitempty"`
 	AuthzID   string                `json:"authz_id,omitempty"`
 	Nonce     string                `json:"nonce,omitempty"`
+	// InviteID is the passkey invite a registration challenge was started from.
+	InviteID string `json:"invite_id,omitempty"`
 	// Email codes: what the code is for, who it went to, its hash, how many
 	// wrong guesses so far, and when the row dies (kept so a re-put after a
 	// wrong guess does not extend the life of the code).
-	Kind     string    `json:"kind,omitempty"` // login_email | verify_email
+	Kind     string    `json:"kind,omitempty"` // login_email | verify_email | activate_passkey | passkey_invite
 	Email    string    `json:"email,omitempty"`
 	CodeHash string    `json:"code_hash,omitempty"`
 	Attempts int       `json:"attempts,omitempty"`

@@ -242,6 +242,39 @@ Nathan made. An owner-provisioned Google account is parked on the identity
 time that person signs in with a verified matching email; a second Google subject with the
 same email is a stranger.
 
+**DECIDED (Nathan, 2026-12-17): a product may invite people itself with one-time passkey
+links.** "A master user of an app should be able to send magic passkey links": a league
+commissioner texts each player a link, the player taps it, registers a passkey and is in. This
+amends the rule above: a closed pool now contains accounts Nathan made **and accounts the product
+invited under its service credential**. Ordinary sign-up (`POST /v1/users`, an unknown Google
+identity) is still refused on a closed pool; an invite is a deliberate, per-person, audited act
+(`user.invite.mint`), not an open door.
+
+How it works (`internal/users/invites.go`, `POST /v1/passkey-invites`):
+
+- The product names the person with a **username** of its own choosing (a team id, a member
+  number). The invite finds or creates a name-based passkey account, identity
+  `username:<key>`, the same shape a password account has after it converts to a passkey. No
+  email is involved, so there is nothing to verify and no new-login alert to send. Tokens carry
+  `preferred_username`, and the mint returns the `usr_` id, so the product can map either to its
+  own record. No new claim and no new account type were needed.
+- The **token is the whole proof**, like a password-reset link: 256 random bits, stored only as
+  a SHA-256 hash, expiring (7 days by default, 30 at most) and single use. Whoever holds the
+  link becomes that account, so the product must deliver it over a channel it trusts and should
+  keep the lifetime short.
+- An invite is stored as a **challenge row** keyed by the hash of its token. The store already
+  makes those expiring and consumable exactly once, so no table or index was added. The cost:
+  invites cannot be listed (the product knows whom it invited; it keeps the `id` to revoke).
+- **Opening the link does not spend it; registering does.** `redeem` hands out creation options
+  and leaves the invite in place, so a cancelled Face ID prompt or a second tab does not burn
+  it. `passkeys/finish` consumes the invite before it stores the credential: of two people
+  racing on one link exactly one gets a passkey.
+- Minting again for the same username reaches the **same account**: that is the re-send and the
+  "new phone" path. An invite never lands on a password account (those upgrade by signing in)
+  or a disabled one.
+- Redeeming with a `login_challenge` completes that parked authorization, so the product gets a
+  normal authorization code and user token out of the first tap.
+
 ### Login flow (Hydra-style: the app owns the screen, we own the ceremony)
 
 1. App → `GET /oauth/authorize` (its own `client_id`, PKCE, `resource` = its resource URL).

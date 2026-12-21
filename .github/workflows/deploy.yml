@@ -41,7 +41,19 @@ jobs:
     name: sam deploy (prod)
     needs: check
     runs-on: ubuntu-latest
+    env:
+      # The account number is a secret so that it is masked everywhere in this
+      # job's public log (role ARN, certificate ARN, stack outputs, bucket name),
+      # and so that no tracked file has to contain it.
+      AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
     steps:
+      - name: Require the account secret, and mask it
+        run: |
+          if [ -z "$AWS_ACCOUNT_ID" ]; then
+            echo "The AWS_ACCOUNT_ID repository secret is not set; refusing to deploy." >&2
+            exit 1
+          fi
+          echo "::add-mask::$AWS_ACCOUNT_ID"
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
@@ -75,7 +87,8 @@ jobs:
           fi
           OVERRIDES=()
           if [ ${#PARAMS[@]} -gt 0 ]; then OVERRIDES=(--parameter-overrides "${PARAMS[@]}"); fi
-          sam deploy --no-confirm-changeset --no-fail-on-empty-changeset "${OVERRIDES[@]}"
+          sam deploy --no-confirm-changeset --no-fail-on-empty-changeset \
+            --s3-bucket "auth-service-sam-artifacts-${AWS_ACCOUNT_ID}" "${OVERRIDES[@]}"
       - name: smoke test
         run: |
           URL=$(aws cloudformation describe-stacks --stack-name auth-service-prod \

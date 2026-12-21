@@ -11,7 +11,10 @@ parallel = true
 
 [default.deploy.parameters]
 capabilities = "CAPABILITY_IAM"
-s3_bucket = "auth-service-sam-artifacts-175284429855"
+# s3_bucket is not kept here: its name ends in the AWS account number, and this
+# repo is public. CI passes --s3-bucket from the AWS_ACCOUNT_ID secret (see
+# .github/workflows/deploy.yml); for a deploy by hand, add
+#   --s3-bucket "auth-service-sam-artifacts-$AWS_ACCOUNT_ID"
 s3_prefix = "auth-service-prod"
 confirm_changeset = false
 fail_on_empty_changeset = false

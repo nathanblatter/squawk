@@ -219,11 +219,7 @@ func (c *Core) VerifyToken(token, audience string) (jwt.Claims, error) {
 // connector authorization requests can be mapped to it.
 func (c *Core) AddResource(ctx context.Context, serviceID, resource string, by Actor) error {
 	u, err := url.Parse(resource)
-	if err != nil || u.Host == "" || u.Fragment != "" {
-		return ErrInvalidResource
-	}
-	localDev := u.Scheme == "http" && u.Hostname() == "localhost"
-	if u.Scheme != "https" && !localDev {
+	if err != nil || u.Host == "" || u.Fragment != "" || !allowedScheme(u) {
 		return ErrInvalidResource
 	}
 	err = c.Store.AddServiceResource(ctx, serviceID, resource)

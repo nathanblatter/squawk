@@ -158,14 +158,52 @@ func (u *Users) newUser(ctx context.Context, svc store.Service, method, email, n
 		Email: email, Name: strings.TrimSpace(name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 		EmailVerified: verified,
 	}
+	return u.insert(ctx, user, auditKind, "method="+method, "")
+}
+
+// insert stores a new account and audits it; a taken identity is
+// ErrIdentityTaken.
+func (u *Users) insert(ctx context.Context, user store.User, auditKind, detail, ip string) (store.User, error) {
 	if err := u.Store.CreateUser(ctx, user); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			return store.User{}, ErrIdentityTaken
 		}
 		return store.User{}, err
 	}
-	u.audit(ctx, auditKind, svc.ID, user.ID, "method="+method, "")
+	u.audit(ctx, auditKind, user.ServiceID, user.ID, detail, ip)
 	return user, nil
+}
+
+// rolesFor gives a new account its roles: the requested ones when given (each
+// must be defined on the service), otherwise the service's defaults.
+func rolesFor(svc store.Service, requested []string) ([]string, error) {
+	if requested == nil {
+		return append([]string(nil), svc.DefaultRoles...), nil
+	}
+	for _, r := range requested {
+		if _, ok := svc.Roles[r]; !ok {
+			return nil, ErrInvalidRole
+		}
+	}
+	return append([]string(nil), requested...), nil
+}
+
+// requireActive refuses a disabled account's sign-in and audits the refusal.
+func (u *Users) requireActive(ctx context.Context, svc store.Service, user store.User, ip string) error {
+	if user.Status != "active" {
+		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
+		return ErrDisabled
+	}
+	return nil
+}
+
+// appAddress is where a person signs in to the product, for emails: the
+// origin of its login page, or its name when that is not a URL.
+func appAddress(svc store.Service) string {
+	if o, err := url.Parse(svc.LoginURL); err == nil && o.Host != "" {
+		return o.Scheme + "://" + o.Host
+	}
+	return svc.Name
 }
 
 // Get fetches a user of a service.
@@ -591,13 +629,9 @@ func (u *Users) LoginGoogle(ctx context.Context, svc store.Service, g GoogleIden
 			Email: email, Name: strings.TrimSpace(g.Name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 			EmailVerified: true, // Google asserted email_verified
 		}
-		if err := u.Store.CreateUser(ctx, user); err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				return store.User{}, ErrIdentityTaken
-			}
+		if user, err = u.insert(ctx, user, "user.create", "method=google", ip); err != nil {
 			return store.User{}, err
 		}
-		u.audit(ctx, "user.create", svc.ID, user.ID, "method=google", ip)
 	case err != nil:
 		return store.User{}, err
 	}
@@ -605,9 +639,8 @@ func (u *Users) LoginGoogle(ctx context.Context, svc store.Service, g GoogleIden
 }
 
 func (u *Users) finishGoogle(ctx context.Context, svc store.Service, user store.User, ip string) (store.User, error) {
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, err
 	}
 	u.audit(ctx, "user.login", svc.ID, user.ID, "google", ip)
 	u.noteLogin(ctx, svc, user, "Google", ip)
@@ -643,12 +676,8 @@ func (u *Users) noteLogin(ctx context.Context, svc store.Service, user store.Use
 		u.audit(ctx, "user.login.alert_suppressed", svc.ID, user.ID, "rate limit", ip)
 		return
 	}
-	app := svc.Name
-	if o, err := url.Parse(svc.LoginURL); err == nil && o.Host != "" {
-		app = o.Scheme + "://" + o.Host
-	}
 	text := fmt.Sprintf("Someone just signed in to your %s account.\n\nWhen:   %s\nHow:    %s\nFrom:   %s\n\nIf this was you, there is nothing to do.\nIf it wasn't, sign in at %s, sign out everywhere from your account settings, and change how you sign in.",
-		svc.Name, now.UTC().Format("2006-01-02 15:04 UTC"), how, ip, app)
+		svc.Name, now.UTC().Format("2006-01-02 15:04 UTC"), how, ip, appAddress(svc))
 	if err := u.Mail.Send(ctx, user.Email, fmt.Sprintf("New sign-in to %s", svc.Name), text); err != nil {
 		u.Log.Error("login alert email failed", "user", user.ID, "err", err)
 		return
@@ -709,9 +738,8 @@ func (u *Users) FinishActivatePasskey(ctx context.Context, svc store.Service, ch
 	if err != nil {
 		return nil, "", store.User{}, err
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return nil, "", store.User{}, ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return nil, "", store.User{}, err
 	}
 	if !user.EmailVerified {
 		user.EmailVerified = true
@@ -804,9 +832,8 @@ func (u *Users) FinishLoginEmail(ctx context.Context, svc store.Service, challen
 	case err != nil:
 		return store.User{}, "", err
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, "", ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, "", err
 	}
 	u.audit(ctx, "user.login", svc.ID, user.ID, "email", ip)
 	u.noteLogin(ctx, svc, user, "email code", ip)

@@ -153,28 +153,16 @@ func (u *Users) newPasswordUser(ctx context.Context, svc store.Service, in Passw
 			return store.User{}, err
 		}
 	}
-	roles := append([]string(nil), svc.DefaultRoles...)
-	if in.Roles != nil {
-		for _, r := range in.Roles {
-			if _, ok := svc.Roles[r]; !ok {
-				return store.User{}, ErrInvalidRole
-			}
-		}
-		roles = append([]string(nil), in.Roles...)
+	roles, err := rolesFor(svc, in.Roles)
+	if err != nil {
+		return store.User{}, err
 	}
 	user := store.User{
 		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodPassword, Identity: usernameIdentity + key,
 		Username: display, PasswordHash: hash, Email: email, Name: strings.TrimSpace(in.Name), Roles: roles, Status: "active", CreatedAt: u.Now(),
 		EmailVerified: true, // the owner vouches; a name-only account has nothing to verify
 	}
-	if err := u.Store.CreateUser(ctx, user); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return store.User{}, ErrIdentityTaken
-		}
-		return store.User{}, err
-	}
-	u.audit(ctx, auditKind, svc.ID, user.ID, "method=password username="+display, "")
-	return user, nil
+	return u.insert(ctx, user, auditKind, "method=password username="+display, "")
 }
 
 // LoginPassword checks a username + password for a parked authorization.
@@ -202,9 +190,8 @@ func (u *Users) LoginPassword(ctx context.Context, svc store.Service, authzID, u
 		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "password", ip)
 		return store.User{}, "", ErrPasswordRejected
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, "", ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, "", err
 	}
 	if err := u.loginAllowed(ctx, svc, user, "password", ip); err != nil {
 		return store.User{}, "", err

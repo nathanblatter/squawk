@@ -122,28 +122,16 @@ func (u *Users) MintPasskeyInvite(ctx context.Context, svc store.Service, in Inv
 }
 
 func (u *Users) newInvitedUser(ctx context.Context, svc store.Service, display, key string, in InviteRequest) (store.User, error) {
-	roles := append([]string(nil), svc.DefaultRoles...)
-	if in.Roles != nil {
-		for _, r := range in.Roles {
-			if _, ok := svc.Roles[r]; !ok {
-				return store.User{}, ErrInvalidRole
-			}
-		}
-		roles = append([]string(nil), in.Roles...)
+	roles, err := rolesFor(svc, in.Roles)
+	if err != nil {
+		return store.User{}, err
 	}
 	user := store.User{
 		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodPasskey, Identity: usernameIdentity + key,
 		Username: display, Name: strings.TrimSpace(in.Name), Roles: roles, Status: "active", CreatedAt: u.Now(),
 		EmailVerified: true, // a name-only account has nothing to verify; the product vouches for who holds the link
 	}
-	if err := u.Store.CreateUser(ctx, user); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return store.User{}, ErrIdentityTaken
-		}
-		return store.User{}, err
-	}
-	u.audit(ctx, "user.create", svc.ID, user.ID, "method=passkey invited username="+display, "")
-	return user, nil
+	return u.insert(ctx, user, "user.create", "method=passkey invited username="+display, "")
 }
 
 // RevokePasskeyInvite kills an unused invite by the id returned at mint time.

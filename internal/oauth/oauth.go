@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -205,7 +206,7 @@ func (s *Server) BeginAuthorize(ctx context.Context, p AuthzParams, ip string) (
 	if err != nil {
 		return AuthzOutcome{}, err
 	}
-	if p.RedirectURI == "" || !contains(c.RedirectURIs, p.RedirectURI) {
+	if p.RedirectURI == "" || !slices.Contains(c.RedirectURIs, p.RedirectURI) {
 		return AuthzOutcome{}, oerr(400, "invalid_request", "redirect_uri is not registered for this client")
 	}
 	bounce := func(code, desc string) AuthzOutcome {
@@ -655,13 +656,4 @@ func (s *Server) audit(ctx context.Context, kind, actor, serviceID, detail, ip s
 	if err := s.Store.AppendAudit(ctx, e); err != nil {
 		s.Log.Error("audit write failed", "kind", kind, "err", err)
 	}
-}
-
-func contains(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
-			return true
-		}
-	}
-	return false
 }

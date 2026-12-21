@@ -1031,15 +1031,6 @@ func normalizeEmail(s string) (string, error) {
 	return s, nil
 }
 
-// ValidLoginURL accepts absolute https URLs (http for localhost dev).
-func ValidLoginURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Fragment != "" {
-		return false
-	}
-	return u.Scheme == "https" || (u.Scheme == "http" && u.Hostname() == "localhost")
-}
-
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func randomToken() string {
@@ -1058,10 +1049,4 @@ func randomBase32(n int) string {
 		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
 	}
 	return strings.ToLower(b32.EncodeToString(buf))[:n]
-}
-
-// Hash is exported for tests that need the identity key format.
-func Hash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
 }

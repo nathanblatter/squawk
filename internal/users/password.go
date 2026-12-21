@@ -3,6 +3,7 @@ package users
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -242,7 +243,7 @@ func (u *Users) SetPassword(ctx context.Context, svc store.Service, userID, pass
 				return store.User{}, err
 			}
 		}
-		u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=password passkeys_removed="+itoa(len(keys)), ip)
+		u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=password passkeys_removed="+strconv.Itoa(len(keys)), ip)
 	}
 	u.audit(ctx, "user.password.set", svc.ID, user.ID, "", ip)
 	return user, nil
@@ -258,16 +259,4 @@ func (u *Users) convertToPasskey(ctx context.Context, svc store.Service, user st
 	}
 	u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=passkey", ip)
 	return user, nil
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

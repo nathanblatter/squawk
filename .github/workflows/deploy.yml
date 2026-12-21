@@ -13,29 +13,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The gate: identical to ci.yml so a red suite never deploys.
+  # The gate is ci.yml itself, so a red suite never deploys and the two
+  # cannot drift apart.
   check:
-    name: gofmt · vet · lint · test
-    runs-on: ubuntu-latest
-    services:
-      dynamodb:
-        image: amazon/dynamodb-local:2.5.4
-        ports: ["8402:8000"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-      - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
-      - run: go vet ./...
-      - uses: golangci/golangci-lint-action@v8
-        with:
-          version: v2.14
-      - run: go test -race ./...
-      - run: cd client && go vet ./... && go test -race ./...
-      - run: go test -race -run TestDynamoLocal ./internal/store/
-        env:
-          AUTH_TEST_DYNAMO_ENDPOINT: http://localhost:8402
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
 
   deploy:
     name: sam deploy (prod)

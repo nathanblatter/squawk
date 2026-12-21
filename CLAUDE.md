@@ -22,7 +22,9 @@ don't invent new ones, log proposals in flightdeck (project slug `auth-service`)
   go-webauthn) · `internal/oauth` (connector + first-party OAuth 2.1) · `internal/users` (end
   users: per-service WebAuthn, Google provider, email codes) · `internal/mailqueue` (SQS outbox)
   · `internal/ratelimit` · `internal/clientip` (the one place that decides the caller's
-  address; never read `X-Forwarded-For` elsewhere) · `internal/config`.
+  address; never read `X-Forwarded-For` elsewhere) · `internal/secrets` (random tokens, ids and
+  their stored hash) · `internal/ceremony` (WebAuthn policy and challenge rows shared by owner
+  and users) · `internal/watest` (test-only software authenticator) · `internal/config`.
 - `client/` is a separate, stdlib-only Go module (the SDK consumers import). Keep it
   dependency-free; `make check` and CI run its tests too.
 - Infra: `infra/template.yaml` (the whole stack) · `infra/bootstrap/github-oidc.yaml`
@@ -37,7 +39,8 @@ store suite against DynamoDB Local and `sam validate --lint`. The gate is the fl
 throwaway signing key; `.env.example` has the knobs.
 
 ## Deploy
-Push to `main` → `.github/workflows/deploy.yml`: the check job, then `sam deploy` via the
+Push to `main` → `.github/workflows/deploy.yml`: the check job (it calls `ci.yml`, the one
+definition of the gate, which also runs on every pull request), then `sam deploy` via the
 GitHub OIDC role (`vars.AWS_DEPLOY_ROLE_ARN`), then a smoke test of `/health` and JWKS.
 Never hand-deploy the stack. `make deploy` exists for the first bootstrap only.
 Custom domain: repo vars `AUTH_DOMAIN_NAME` + `AUTH_CERTIFICATE_ARN`; empty = execute-api URL.

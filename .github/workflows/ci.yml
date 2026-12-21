@@ -1,8 +1,9 @@
 name: CI
+# The one definition of the gate. It runs on every pull request, and
+# deploy.yml calls it before a deploy, so a push to main runs it once.
 on:
-  push:
-    branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read

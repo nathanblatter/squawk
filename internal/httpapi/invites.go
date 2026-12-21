@@ -92,9 +92,8 @@ func (s *Server) redeemPasskeyInvite(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	ipKey := "login:ip:" + clientip.From(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	if in.LoginChallenge != "" && !s.pendingFor(w, r, svc, in.LoginChallenge) {

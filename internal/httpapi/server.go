@@ -9,13 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/core"
 	"github.com/nathanblatter/squawk/internal/jwt"
 	"github.com/nathanblatter/squawk/internal/oauth"
@@ -116,7 +116,7 @@ func (s *Server) withCommon(next http.Handler) http.Handler {
 		rw := &statusWriter{ResponseWriter: w, status: 200}
 		next.ServeHTTP(rw, r)
 		s.Log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rw.status,
-			"ms", time.Since(start).Milliseconds(), "ip", clientIP(r))
+			"ms", time.Since(start).Milliseconds(), "ip", clientip.From(r))
 	})
 }
 
@@ -186,7 +186,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 401, "invalid_client", "client_id and client_secret required")
 		return
 	}
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ipKey, clientKey := "token:ip:"+ip, "token:client:"+clientID
 	if !s.Limit.Allow(r.Context(), ratelimit.TokenIP, ipKey) {
 		tooMany(w, ratelimit.TokenIP)
@@ -295,7 +295,7 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) actor(r *http.Request) core.Actor {
-	return core.Actor{ID: "admin:" + s.adminMethod(r), IP: clientIP(r)}
+	return core.Actor{ID: "admin:" + s.adminMethod(r), IP: clientip.From(r)}
 }
 
 // ── owner console ──────────────────────────────────────────────────────────
@@ -333,7 +333,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, "login:ip:"+clientIP(r)) {
+	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, "login:ip:"+clientip.From(r)) {
 		tooMany(w, ratelimit.LoginIP)
 		return
 	}
@@ -351,7 +351,7 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	ipKey := "login:ip:" + clientIP(r)
+	ipKey := "login:ip:" + clientip.From(r)
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
 		tooMany(w, ratelimit.LoginIP)
 		return
@@ -406,7 +406,7 @@ func (s *Server) passkeyBegin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	q := r.URL.Query()
-	ipKey := "login:ip:" + clientIP(r)
+	ipKey := "login:ip:" + clientip.From(r)
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
 		tooMany(w, ratelimit.LoginIP)
 		return
@@ -442,7 +442,7 @@ func (s *Server) recoveryStatus(w http.ResponseWriter, r *http.Request) {
 // recoveryGenerate replaces the code set. The plain codes are in this
 // response and nowhere else.
 func (s *Server) recoveryGenerate(w http.ResponseWriter, r *http.Request) {
-	codes, err := s.Owner.GenerateRecoveryCodes(r.Context(), clientIP(r))
+	codes, err := s.Owner.GenerateRecoveryCodes(r.Context(), clientip.From(r))
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -452,7 +452,7 @@ func (s *Server) recoveryGenerate(w http.ResponseWriter, r *http.Request) {
 
 // recoverLogin opens a recovery session from a code. Public, rate limited.
 func (s *Server) recoverLogin(w http.ResponseWriter, r *http.Request) {
-	ipKey := "login:ip:" + clientIP(r)
+	ipKey := "login:ip:" + clientip.From(r)
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
 		tooMany(w, ratelimit.LoginIP)
 		return
@@ -461,7 +461,7 @@ func (s *Server) recoverLogin(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	tok, exp, err := s.Owner.RecoverLogin(r.Context(), in.Code, clientIP(r))
+	tok, exp, err := s.Owner.RecoverLogin(r.Context(), in.Code, clientip.From(r))
 	if errors.Is(err, owner.ErrRecoveryInvalid) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 		writeJSON(w, 401, map[string]string{"error": "recovery_code_rejected"})
@@ -478,7 +478,7 @@ func (s *Server) recoverLogin(w http.ResponseWriter, r *http.Request) {
 // logoutEverywhere (auth-service-11) kills every console session and every
 // connector refresh token the owner holds, including the caller's.
 func (s *Server) logoutEverywhere(w http.ResponseWriter, r *http.Request) {
-	if err := s.Owner.LogoutEverywhere(r.Context(), clientIP(r)); err != nil {
+	if err := s.Owner.LogoutEverywhere(r.Context(), clientip.From(r)); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -605,7 +605,7 @@ func (s *Server) oauthMetadata(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) oauthRegister(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	// Registrations are cheap to spam; count every one against the IP.
 	key := "oauth:register:ip:" + ip
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, key) {
@@ -635,7 +635,7 @@ func (s *Server) oauthRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
-	out, err := s.OAuth.BeginAuthorize(r.Context(), oauth.ParseAuthz(r.URL.Query()), clientIP(r))
+	out, err := s.OAuth.BeginAuthorize(r.Context(), oauth.ParseAuthz(r.URL.Query()), clientip.From(r))
 	if s.oauthFail(w, err) {
 		return
 	}
@@ -652,7 +652,7 @@ func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request, req oauth.TokenRequest) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ipKey := "token:ip:" + ip
 	if !s.Limit.Allow(r.Context(), ratelimit.TokenIP, ipKey) {
 		tooMany(w, ratelimit.TokenIP)
@@ -721,7 +721,7 @@ func (s *Server) stepUpFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "passkey_required"})
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
+	ipKey := "login:ip:" + clientip.From(r)
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
 		tooMany(w, ratelimit.LoginIP)
 		return
@@ -756,12 +756,12 @@ func (s *Server) pendingApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
-	loc, err := s.OAuth.Approve(r.Context(), r.PathValue("id"), clientIP(r))
+	loc, err := s.OAuth.Approve(r.Context(), r.PathValue("id"), clientip.From(r))
 	s.approvalResult(w, loc, err)
 }
 
 func (s *Server) deny(w http.ResponseWriter, r *http.Request) {
-	loc, err := s.OAuth.Deny(r.Context(), r.PathValue("id"), clientIP(r))
+	loc, err := s.OAuth.Deny(r.Context(), r.PathValue("id"), clientip.From(r))
 	s.approvalResult(w, loc, err)
 }
 
@@ -933,22 +933,6 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	return true
-}
-
-// clientIP prefers the first X-Forwarded-For hop (API Gateway sets it from the
-// real source), then RemoteAddr.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			return strings.TrimSpace(first)
-		}
-		return strings.TrimSpace(xff)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 type serviceInfo struct {

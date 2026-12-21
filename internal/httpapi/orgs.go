@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
@@ -246,7 +247,7 @@ func (s *Server) inviteOrgMember(w http.ResponseWriter, r *http.Request) {
 		tooMany(w, ratelimit.EmailSend)
 		return
 	}
-	inv, err := s.Users.Invite(r.Context(), svc, r.PathValue("id"), in.Email, in.Role, in.InvitedBy, clientIP(r))
+	inv, err := s.Users.Invite(r.Context(), svc, r.PathValue("id"), in.Email, in.Role, in.InvitedBy, clientip.From(r))
 	if s.userFail(w, err) {
 		return
 	}
@@ -279,7 +280,7 @@ func (s *Server) revokeOrgInvite(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if s.userFail(w, s.Users.RevokeInvite(r.Context(), svc.ID, r.PathValue("id"), r.PathValue("email"), clientIP(r))) {
+	if s.userFail(w, s.Users.RevokeInvite(r.Context(), svc.ID, r.PathValue("id"), r.PathValue("email"), clientip.From(r))) {
 		return
 	}
 	w.WriteHeader(204)

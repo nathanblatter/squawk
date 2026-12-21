@@ -21,7 +21,8 @@ don't invent new ones, log proposals in flightdeck (project slug `auth-service`)
   `internal/jwt` (ES256 compact JWS, JWKS) · `internal/owner` (owner passkeys + console sessions,
   go-webauthn) · `internal/oauth` (connector + first-party OAuth 2.1) · `internal/users` (end
   users: per-service WebAuthn, Google provider, email codes) · `internal/mailqueue` (SQS outbox)
-  · `internal/ratelimit` · `internal/config`.
+  · `internal/ratelimit` · `internal/clientip` (the one place that decides the caller's
+  address; never read `X-Forwarded-For` elsewhere) · `internal/config`.
 - `client/` is a separate, stdlib-only Go module (the SDK consumers import). Keep it
   dependency-free; `make check` and CI run its tests too.
 - Infra: `infra/template.yaml` (the whole stack) · `infra/bootstrap/github-oidc.yaml`

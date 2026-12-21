@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -340,6 +341,31 @@ func TestCookieFlags(t *testing.T) {
 	}
 	if c == nil || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/admin" {
 		t.Fatalf("cookie flags: %+v", c)
+	}
+}
+
+// A caller cannot reset its per-address limit by sending a different
+// X-Forwarded-For value on every attempt.
+func TestForwardedHeaderDoesNotEvadeAddressLimit(t *testing.T) {
+	ts := newServer(t)
+	attempt := func(i int) int {
+		t.Helper()
+		// A fresh client id each time, so only the per-address limit can trip.
+		form := url.Values{"grant_type": {"client_credentials"}, "client_id": {"svc_missing" + strconv.Itoa(i)}, "client_secret": {"nbk_wrong"}}
+		resp := doRaw(t, "POST", ts.URL+"/v1/token", map[string]string{
+			"Content-Type":    "application/x-www-form-urlencoded",
+			"X-Forwarded-For": "203.0.113." + strconv.Itoa(i),
+		}, form.Encode())
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < ratelimit.TokenIP.Limit; i++ {
+		if code := attempt(i); code != 401 {
+			t.Fatalf("attempt %d: %d", i, code)
+		}
+	}
+	if code := attempt(ratelimit.TokenIP.Limit); code != 429 {
+		t.Fatalf("after %d failures with rotating X-Forwarded-For: %d, want 429", ratelimit.TokenIP.Limit, code)
 	}
 }
 
@@ -1070,20 +1096,19 @@ func TestEmailCodeHTTP(t *testing.T) {
 		t.Fatalf("replay: %d", code)
 	}
 	// A second sign-in from another address raises a new-login alert email.
+	// The address arrives the way the Lambda adapter delivers it: in RemoteAddr.
+	handler := srv.Handler()
 	doFrom := func(ip, method, path, body string) (int, map[string]any) {
 		t.Helper()
-		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = ip
 		req.Header.Set("Authorization", svcTok)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Forwarded-For", ip)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
 		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
+		_ = json.NewDecoder(rec.Body).Decode(&out)
+		return rec.Code, out
 	}
 	_, b2 := doFrom("203.0.113.9", "POST", "/v1/login/email/begin", `{"login_challenge":"`+authorize()+`","email":"player@x.test"}`)
 	if code, _ := doFrom("203.0.113.9", "POST", "/v1/login/email/finish?challenge="+b2["challenge_id"].(string), `{"code":"`+mail.code(t)+`"}`); code != 200 {

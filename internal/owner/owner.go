@@ -25,6 +25,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -235,7 +236,7 @@ func (o *Owner) FinishRegistration(ctx context.Context, challengeID, name string
 	if err := o.Store.PutPasskey(ctx, pk); err != nil {
 		return store.Passkey{}, err
 	}
-	o.audit(ctx, "passkey.register", "pk="+pk.ID+" name="+name, clientIP(r))
+	o.audit(ctx, "passkey.register", "pk="+pk.ID+" name="+name, clientip.From(r))
 	pk.Data = nil
 	return pk, nil
 }
@@ -260,7 +261,7 @@ func (o *Owner) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion, 
 // FinishLogin verifies the assertion and opens a session. The returned token
 // is the cookie value; only its hash is stored.
 func (o *Owner) FinishLogin(ctx context.Context, challengeID string, r *http.Request) (token string, expires time.Time, err error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	sess, err := o.loadChallenge(ctx, challengeID)
 	if err != nil {
 		return "", time.Time{}, err
@@ -281,7 +282,7 @@ func (o *Owner) FinishLogin(ctx context.Context, challengeID string, r *http.Req
 // passkeys with the given relying party, persists the sign counter and
 // returns the passkey id. Failures are audited under deniedKind.
 func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess webauthn.SessionData, r *http.Request, deniedKind string) (string, error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	u, keys, err := o.loadUser(ctx)
 	if err != nil {
 		return "", err
@@ -368,7 +369,7 @@ func (o *Owner) FinishLoginFor(ctx context.Context, svc store.Service, challenge
 	if err != nil {
 		return "", err
 	}
-	o.audit(ctx, "owner.login", "pk="+pk+" service="+svc.ID, clientIP(r))
+	o.audit(ctx, "owner.login", "pk="+pk+" service="+svc.ID, clientip.From(r))
 	return ch.AuthzID, nil
 }
 
@@ -399,7 +400,7 @@ func (o *Owner) BeginStepUp(ctx context.Context) (*protocol.CredentialAssertion,
 
 // FinishStepUp verifies the assertion and refreshes the session's VerifiedAt.
 func (o *Owner) FinishStepUp(ctx context.Context, challengeID, sessionToken string, r *http.Request) error {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	sess, err := o.loadChallenge(ctx, challengeID)
 	if err != nil {
 		return err
@@ -624,19 +625,4 @@ func randomToken() string {
 		panic(fmt.Sprintf("owner: crypto/rand failed: %v", err))
 	}
 	return b64(b[:])
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
-	}
-	return host
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -462,18 +463,18 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 		// racing on one invite, exactly one gets a passkey.
 		inv, err := u.takeInvite(ctx, svc, ch.InviteID)
 		if err != nil || inv.UserID != user.ID {
-			u.audit(ctx, "user.invite.denied", svc.ID, user.ID, "spent or revoked during registration", clientIP(r))
+			u.audit(ctx, "user.invite.denied", svc.ID, user.ID, "spent or revoked during registration", clientip.From(r))
 			return store.UserPasskey{}, "", ErrCeremony
 		}
-		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientIP(r))
+		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientip.From(r))
 	}
 	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: b64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
 	if err := u.Store.PutUserPasskey(ctx, pk); err != nil {
 		return store.UserPasskey{}, "", err
 	}
-	u.audit(ctx, "user.passkey.register", svc.ID, user.ID, "pk="+pk.ID, clientIP(r))
+	u.audit(ctx, "user.passkey.register", svc.ID, user.ID, "pk="+pk.ID, clientip.From(r))
 	if user.Method == MethodPassword {
-		if user, err = u.convertToPasskey(ctx, svc, user, clientIP(r)); err != nil {
+		if user, err = u.convertToPasskey(ctx, svc, user, clientip.From(r)); err != nil {
 			return store.UserPasskey{}, "", err
 		}
 	}
@@ -482,8 +483,8 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 		if ch.InviteID != "" {
 			how = "passkey invite"
 		}
-		u.audit(ctx, "user.login", svc.ID, user.ID, how, clientIP(r))
-		u.noteLogin(ctx, svc, user, "new passkey", clientIP(r))
+		u.audit(ctx, "user.login", svc.ID, user.ID, how, clientip.From(r))
+		u.noteLogin(ctx, svc, user, "new passkey", clientip.From(r))
 	}
 	pk.Data = nil
 	return pk, ch.AuthzID, nil
@@ -507,7 +508,7 @@ func (u *Users) BeginLoginPasskey(ctx context.Context, svc store.Service, authzI
 // FinishLoginPasskey verifies the assertion and returns the user plus the
 // authz id the ceremony was started for.
 func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, challengeID string, r *http.Request) (store.User, string, error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ch, err := u.loadChallenge(ctx, challengeID)
 	if err != nil || ch.ServiceID != svc.ID {
 		return store.User{}, "", ErrCeremony
@@ -1057,21 +1058,6 @@ func randomBase32(n int) string {
 		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
 	}
 	return strings.ToLower(b32.EncodeToString(buf))[:n]
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
-	}
-	return host
 }
 
 // Hash is exported for tests that need the identity key format.

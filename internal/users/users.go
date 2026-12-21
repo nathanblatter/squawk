@@ -524,7 +524,10 @@ func (u *Users) BeginLoginPasskey(ctx context.Context, svc store.Service, authzI
 func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, challengeID string, r *http.Request) (store.User, string, error) {
 	ip := clientip.From(r)
 	ch, err := u.loadChallenge(ctx, challengeID)
-	if err != nil || ch.ServiceID != svc.ID {
+	// A challenge of another kind on the same service (an email-code one, say)
+	// carries no WebAuthn session; without the nil check, finishing a passkey
+	// sign-in against it dereferenced nil and crashed the request.
+	if err != nil || ch.ServiceID != svc.ID || ch.Session == nil {
 		return store.User{}, "", ErrCeremony
 	}
 	wa, err := u.webauthnFor(svc)

@@ -1236,3 +1236,19 @@ func TestE2EPasskeyActivationThenSignIn(t *testing.T) {
 		t.Fatalf("exchange: %d %v", code, tk)
 	}
 }
+
+// A passkey finish pointed at an email-code challenge of the same service must
+// be refused like any other wrong challenge. It used to panic (nil WebAuthn
+// session) and the caller got no response at all.
+func TestE2EPasskeyFinishOnEmailCodeChallenge(t *testing.T) {
+	ts, _ := newServerWithStore(t, e2eIssuer)
+	p := e2eNewProduct(t, ts, "codenames", true)
+	_, key := p.newUser(t, "pat@x.test")
+	_, opts := p.begin(t, "/v1/login/passkey/begin", p.authorize(t, "read"))
+	code, b := p.post(t, "/v1/login/email/begin", `{"login_challenge":"`+p.authorize(t, "read")+`","email":"player@x.test"}`)
+	if code != 200 {
+		t.Fatalf("email/begin: %d %v", code, b)
+	}
+	code, fin := p.finish(t, "/v1/login/passkey/finish", b["challenge_id"].(string), key.assert(t, opts, p.origin))
+	e2eRejected(t, "passkey finish on an email-code challenge", code, fin)
+}

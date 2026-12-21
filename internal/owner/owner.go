@@ -23,6 +23,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/ceremony"
 	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
@@ -31,8 +32,6 @@ import (
 const (
 	// SessionTTL is how long a console sign-in lasts (Nathan, 2026-10-15: 1 hour).
 	SessionTTL = time.Hour
-	// ChallengeTTL bounds a WebAuthn ceremony.
-	ChallengeTTL = 5 * time.Minute
 	// StepUpWindow is how recent a passkey assertion must be for a sensitive
 	// action (auth-service-17).
 	StepUpWindow = 5 * time.Minute
@@ -100,15 +99,7 @@ func RPIDFor(host string) string {
 func (o *Owner) RPID() string { return o.rpID }
 
 func newRP(rpID string, origins []string) (*webauthn.WebAuthn, error) {
-	wa, err := webauthn.New(&webauthn.Config{
-		RPID:          rpID,
-		RPDisplayName: rpID + " owner",
-		RPOrigins:     origins,
-		Timeouts: webauthn.TimeoutsConfig{
-			Login:        webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-			Registration: webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-		},
-	})
+	wa, err := ceremony.NewRP(rpID, rpID+" owner", origins)
 	if err != nil {
 		return nil, fmt.Errorf("owner: webauthn config: %w", err)
 	}
@@ -187,17 +178,7 @@ func (o *Owner) BeginRegistration(ctx context.Context) (*protocol.CredentialCrea
 	if err != nil {
 		return nil, "", err
 	}
-	exclude := make([]protocol.CredentialDescriptor, 0, len(u.creds))
-	for _, c := range u.creds {
-		exclude = append(exclude, c.Descriptor())
-	}
-	opts, sess, err := o.WA.BeginRegistration(u,
-		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementRequired,
-			UserVerification: protocol.VerificationRequired,
-		}),
-		webauthn.WithExclusions(exclude),
-	)
+	opts, sess, err := o.WA.BeginRegistration(u, ceremony.RegistrationOptions(u.creds)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -224,13 +205,7 @@ func (o *Owner) FinishRegistration(ctx context.Context, challengeID, name string
 	if err != nil {
 		return store.Passkey{}, err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "Passkey"
-	}
-	if len(name) > 60 {
-		name = name[:60]
-	}
+	name = ceremony.PasskeyName(name)
 	pk := store.Passkey{ID: secrets.B64(cred.ID), Name: name, CreatedAt: o.Now(), Data: data}
 	if err := o.Store.PutPasskey(ctx, pk); err != nil {
 		return store.Passkey{}, err
@@ -566,12 +541,8 @@ func (o *Owner) saveChallenge(ctx context.Context, sess *webauthn.SessionData) (
 }
 
 func (o *Owner) saveChallengeFor(ctx context.Context, ch challenge) (string, error) {
-	data, err := json.Marshal(ch)
-	if err != nil {
-		return "", err
-	}
 	id := secrets.Token()
-	return id, o.Store.PutChallenge(ctx, id, data, o.Now().Add(ChallengeTTL))
+	return id, ceremony.Save(ctx, o.Store, id, ch, o.Now().Add(ceremony.TTL))
 }
 
 // loadChallenge consumes a console ceremony's challenge.
@@ -587,21 +558,11 @@ func (o *Owner) loadChallenge(ctx context.Context, id string) (webauthn.SessionD
 }
 
 func (o *Owner) loadChallengeFor(ctx context.Context, id string) (challenge, error) {
-	if id == "" {
-		return challenge{}, ErrCeremony
-	}
-	data, err := o.Store.ConsumeChallenge(ctx, id, o.Now())
+	ch, err := ceremony.Load[challenge](ctx, o.Store, id, o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return challenge{}, ErrCeremony
 	}
-	if err != nil {
-		return challenge{}, err
-	}
-	var ch challenge
-	if err := json.Unmarshal(data, &ch); err != nil {
-		return challenge{}, ErrCeremony
-	}
-	return ch, nil
+	return ch, err
 }
 
 func (o *Owner) audit(ctx context.Context, kind, detail, ip string) {

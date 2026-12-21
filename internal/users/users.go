@@ -23,6 +23,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/ceremony"
 	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
@@ -40,9 +41,6 @@ const (
 	CodeAttempts = 5
 	// SeenIPTTL is how long a sign-in address stays "known" for new-login alerts.
 	SeenIPTTL = 90 * 24 * time.Hour
-
-	// ChallengeTTL bounds a WebAuthn ceremony.
-	ChallengeTTL = 5 * time.Minute
 )
 
 var (
@@ -104,13 +102,7 @@ func (u *Users) webauthnFor(svc store.Service) (*webauthn.WebAuthn, error) {
 	if wa, ok := u.wa[key]; ok {
 		return wa, nil
 	}
-	wa, err := webauthn.New(&webauthn.Config{
-		RPID: svc.RPID, RPDisplayName: svc.Name, RPOrigins: svc.Origins,
-		Timeouts: webauthn.TimeoutsConfig{
-			Login:        webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-			Registration: webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-		},
-	})
+	wa, err := ceremony.NewRP(svc.RPID, svc.Name, svc.Origins)
 	if err != nil {
 		return nil, fmt.Errorf("users: webauthn config for %s: %w", svc.Slug, err)
 	}
@@ -404,16 +396,7 @@ func (u *Users) beginRegisterFor(ctx context.Context, svc store.Service, user st
 	if err != nil {
 		return nil, "", err
 	}
-	exclude := make([]protocol.CredentialDescriptor, 0, len(w.creds))
-	for _, c := range w.creds {
-		exclude = append(exclude, c.Descriptor())
-	}
-	opts, sess, err := wa.BeginRegistration(w,
-		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey: protocol.ResidentKeyRequirementRequired, UserVerification: protocol.VerificationRequired,
-		}),
-		webauthn.WithExclusions(exclude),
-	)
+	opts, sess, err := wa.BeginRegistration(w, ceremony.RegistrationOptions(w.creds)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -450,13 +433,7 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 	if err != nil {
 		return store.UserPasskey{}, "", err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "Passkey"
-	}
-	if len(name) > 60 {
-		name = name[:60]
-	}
+	name = ceremony.PasskeyName(name)
 	if ch.InviteID != "" {
 		// The link is spent here, before the credential is stored: of two people
 		// racing on one invite, exactly one gets a passkey.
@@ -961,33 +938,19 @@ type challengeData struct {
 
 func (u *Users) saveChallenge(ctx context.Context, c challengeData) (string, error) {
 	id := "u" + secrets.Token()
-	return id, u.putChallenge(ctx, id, c, u.Now().Add(ChallengeTTL))
+	return id, u.putChallenge(ctx, id, c, u.Now().Add(ceremony.TTL))
 }
 
 func (u *Users) putChallenge(ctx context.Context, id string, c challengeData, expires time.Time) error {
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return u.Store.PutChallenge(ctx, id, data, expires)
+	return ceremony.Save(ctx, u.Store, id, c, expires)
 }
 
 func (u *Users) loadChallenge(ctx context.Context, id string) (challengeData, error) {
-	if id == "" {
-		return challengeData{}, ErrCeremony
-	}
-	data, err := u.Store.ConsumeChallenge(ctx, id, u.Now())
+	c, err := ceremony.Load[challengeData](ctx, u.Store, id, u.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return challengeData{}, ErrCeremony
 	}
-	if err != nil {
-		return challengeData{}, err
-	}
-	var c challengeData
-	if err := json.Unmarshal(data, &c); err != nil {
-		return challengeData{}, ErrCeremony
-	}
-	return c, nil
+	return c, err
 }
 
 // SaveGoogleState parks the authz id behind a random state for the Google

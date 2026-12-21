@@ -1,6 +1,7 @@
 package owner
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
+	"github.com/nathanblatter/squawk/internal/watest"
 )
 
 func newOwner(t *testing.T) (*Owner, *store.Memory) {
@@ -308,5 +310,57 @@ func TestFresh(t *testing.T) {
 	}
 	if o.Fresh(store.Session{Method: "passkey"}) {
 		t.Fatal("never-verified session should not be fresh")
+	}
+}
+
+// A full registration with a software authenticator: the passkey is stored
+// under a tidied name, without its key material in the answer, and the next
+// registration excludes it.
+func TestRegisterPasskey(t *testing.T) {
+	o, mem := newOwner(t)
+	ctx := context.Background()
+	register := func(name string) store.Passkey {
+		t.Helper()
+		opts, chID, err := o.BeginRegistration(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := watest.Attestation(t, opts.Response.RelyingParty.ID, opts.Response.Challenge.String(), "https://auth.test")
+		pk, err := o.FinishRegistration(ctx, chID, name, httptest.NewRequest("POST", "/", bytes.NewReader(body)))
+		if err != nil {
+			t.Fatalf("register %q: %v", name, err)
+		}
+		return pk
+	}
+	first := register("  " + strings.Repeat("n", 70) + " ")
+	if first.Name != strings.Repeat("n", 60) || first.ID == "" || first.Data != nil {
+		t.Fatalf("first passkey: %+v", first)
+	}
+	if second := register(""); second.Name != "Passkey" {
+		t.Fatalf("unnamed passkey is called %q", second.Name)
+	}
+	keys, _ := mem.ListPasskeys(ctx)
+	if len(keys) != 2 || len(keys[0].Data) == 0 {
+		t.Fatalf("stored passkeys: %d", len(keys))
+	}
+	opts, _, err := o.BeginRegistration(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	excluded := map[string]bool{}
+	for _, c := range opts.Response.CredentialExcludeList {
+		excluded[secrets.B64(c.CredentialID)] = true
+	}
+	if len(excluded) != 2 || !excluded[first.ID] {
+		t.Fatalf("exclude list: %v", excluded)
+	}
+	n := 0
+	for _, e := range mem.Audit {
+		if e.Kind == "passkey.register" {
+			n++
+		}
+	}
+	if n != 2 {
+		t.Fatalf("passkey.register audit rows: %d", n)
 	}
 }

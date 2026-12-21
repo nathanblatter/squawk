@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
@@ -47,7 +49,7 @@ func newServerWithStore(t *testing.T, issuer string) (*httptest.Server, *store.M
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Core: c, Owner: own, Limit: ratelimit.New(mem), OAuth: oauth.New(c), Users: users.New(mem), AdminTokenHash: core.HashSecret(adminToken), Version: "test"}
+	srv := &Server{Core: c, Owner: own, Limit: ratelimit.New(mem), OAuth: oauth.New(c), Users: users.New(mem), AdminTokenHash: secrets.Hash(adminToken), Version: "test"}
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 	lastServer = srv
@@ -268,7 +270,7 @@ func TestConsoleAndSessions(t *testing.T) {
 	// Simulate a completed passkey login by inserting a session directly.
 	now := time.Now()
 	tok := "session-token-for-tests"
-	if err := mem.PutSession(ctx, store.Session{Hash: core.HashSecret(tok), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL)}); err != nil {
+	if err := mem.PutSession(ctx, store.Session{Hash: secrets.Hash(tok), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL)}); err != nil {
 		t.Fatal(err)
 	}
 	cookie := map[string]string{"Cookie": sessionCookie + "=" + tok}
@@ -340,6 +342,31 @@ func TestCookieFlags(t *testing.T) {
 	}
 	if c == nil || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.Path != "/admin" {
 		t.Fatalf("cookie flags: %+v", c)
+	}
+}
+
+// A caller cannot reset its per-address limit by sending a different
+// X-Forwarded-For value on every attempt.
+func TestForwardedHeaderDoesNotEvadeAddressLimit(t *testing.T) {
+	ts := newServer(t)
+	attempt := func(i int) int {
+		t.Helper()
+		// A fresh client id each time, so only the per-address limit can trip.
+		form := url.Values{"grant_type": {"client_credentials"}, "client_id": {"svc_missing" + strconv.Itoa(i)}, "client_secret": {"nbk_wrong"}}
+		resp := doRaw(t, "POST", ts.URL+"/v1/token", map[string]string{
+			"Content-Type":    "application/x-www-form-urlencoded",
+			"X-Forwarded-For": "203.0.113." + strconv.Itoa(i),
+		}, form.Encode())
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	for i := 0; i < ratelimit.TokenIP.Limit; i++ {
+		if code := attempt(i); code != 401 {
+			t.Fatalf("attempt %d: %d", i, code)
+		}
+	}
+	if code := attempt(ratelimit.TokenIP.Limit); code != 429 {
+		t.Fatalf("after %d failures with rotating X-Forwarded-For: %d, want 429", ratelimit.TokenIP.Limit, code)
 	}
 }
 
@@ -471,7 +498,7 @@ func TestConnectorOAuthFlow(t *testing.T) {
 	// Passkey session approves (cookie + same-origin).
 	now := time.Now()
 	tok := "sess"
-	_ = mem.PutSession(ctx, store.Session{Hash: core.HashSecret(tok), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL), Method: "passkey"})
+	_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash(tok), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL), Method: "passkey"})
 	hdr := map[string]string{"Cookie": sessionCookie + "=" + tok, "Origin": "https://auth.test"}
 	// Session without a recent assertion must step up first.
 	resp = doRaw(t, "POST", ts.URL+"/admin/authorize/"+authzID+"/approve", hdr, "")
@@ -481,7 +508,7 @@ func TestConnectorOAuthFlow(t *testing.T) {
 	if resp.StatusCode != 401 || stale["error"] != "step_up_required" {
 		t.Fatalf("approve with stale session: %d %v", resp.StatusCode, stale)
 	}
-	_ = mem.TouchSessionVerified(ctx, core.HashSecret(tok), now)
+	_ = mem.TouchSessionVerified(ctx, secrets.Hash(tok), now)
 	resp = doRaw(t, "POST", ts.URL+"/admin/authorize/"+authzID+"/approve", hdr, "")
 	var out map[string]string
 	_ = json.NewDecoder(resp.Body).Decode(&out)
@@ -603,7 +630,7 @@ func TestAuditAndLogoutEverywhere(t *testing.T) {
 	// Two sessions; logout-everywhere from one kills both.
 	now := time.Now()
 	for _, tok := range []string{"s1", "s2"} {
-		_ = mem.PutSession(ctx, store.Session{Hash: core.HashSecret(tok), CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(owner.SessionTTL)})
+		_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash(tok), CreatedAt: now.Add(-time.Second), ExpiresAt: now.Add(owner.SessionTTL)})
 	}
 	hdr := map[string]string{"Cookie": sessionCookie + "=s1", "Origin": "https://auth.test"}
 	resp := doRaw(t, "POST", ts.URL+"/admin/logout-everywhere", hdr, "")
@@ -628,7 +655,7 @@ func TestStepUp(t *testing.T) {
 	id := svc["id"].(string)
 	now := time.Now()
 	tok := "stale"
-	_ = mem.PutSession(ctx, store.Session{Hash: core.HashSecret(tok), CreatedAt: now.Add(-20 * time.Minute), ExpiresAt: now.Add(owner.SessionTTL),
+	_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash(tok), CreatedAt: now.Add(-20 * time.Minute), ExpiresAt: now.Add(owner.SessionTTL),
 		Method: "passkey", VerifiedAt: now.Add(-20 * time.Minute)})
 	hdr := map[string]string{"Cookie": sessionCookie + "=" + tok, "Origin": "https://auth.test"}
 
@@ -658,14 +685,14 @@ func TestStepUp(t *testing.T) {
 		t.Fatalf("step-up begin: %d", resp.StatusCode)
 	}
 	// Simulate a completed step-up.
-	_ = mem.TouchSessionVerified(ctx, core.HashSecret(tok), now)
+	_ = mem.TouchSessionVerified(ctx, secrets.Hash(tok), now)
 	resp = doRaw(t, "POST", ts.URL+"/admin/services/"+id+"/credentials", hdr, "")
 	resp.Body.Close()
 	if resp.StatusCode != 201 {
 		t.Fatalf("mint after step-up: %d", resp.StatusCode)
 	}
 	// A recovery session can never mint.
-	_ = mem.PutSession(ctx, store.Session{Hash: core.HashSecret("rec"), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL), Method: "recovery", VerifiedAt: now})
+	_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash("rec"), CreatedAt: now, ExpiresAt: now.Add(owner.SessionTTL), Method: "recovery", VerifiedAt: now})
 	resp = doRaw(t, "POST", ts.URL+"/admin/services/"+id+"/credentials", map[string]string{"Cookie": sessionCookie + "=rec", "Origin": "https://auth.test"}, "")
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	resp.Body.Close()
@@ -1070,20 +1097,19 @@ func TestEmailCodeHTTP(t *testing.T) {
 		t.Fatalf("replay: %d", code)
 	}
 	// A second sign-in from another address raises a new-login alert email.
+	// The address arrives the way the Lambda adapter delivers it: in RemoteAddr.
+	handler := srv.Handler()
 	doFrom := func(ip, method, path, body string) (int, map[string]any) {
 		t.Helper()
-		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = ip
 		req.Header.Set("Authorization", svcTok)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Forwarded-For", ip)
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
 		var out map[string]any
-		_ = json.NewDecoder(resp.Body).Decode(&out)
-		return resp.StatusCode, out
+		_ = json.NewDecoder(rec.Body).Decode(&out)
+		return rec.Code, out
 	}
 	_, b2 := doFrom("203.0.113.9", "POST", "/v1/login/email/begin", `{"login_challenge":"`+authorize()+`","email":"player@x.test"}`)
 	if code, _ := doFrom("203.0.113.9", "POST", "/v1/login/email/finish?challenge="+b2["challenge_id"].(string), `{"code":"`+mail.code(t)+`"}`); code != 200 {

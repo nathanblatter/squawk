@@ -3,11 +3,13 @@ package users
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"unicode"
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -151,28 +153,16 @@ func (u *Users) newPasswordUser(ctx context.Context, svc store.Service, in Passw
 			return store.User{}, err
 		}
 	}
-	roles := append([]string(nil), svc.DefaultRoles...)
-	if in.Roles != nil {
-		for _, r := range in.Roles {
-			if _, ok := svc.Roles[r]; !ok {
-				return store.User{}, ErrInvalidRole
-			}
-		}
-		roles = append([]string(nil), in.Roles...)
+	roles, err := rolesFor(svc, in.Roles)
+	if err != nil {
+		return store.User{}, err
 	}
 	user := store.User{
-		ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: MethodPassword, Identity: usernameIdentity + key,
+		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodPassword, Identity: usernameIdentity + key,
 		Username: display, PasswordHash: hash, Email: email, Name: strings.TrimSpace(in.Name), Roles: roles, Status: "active", CreatedAt: u.Now(),
 		EmailVerified: true, // the owner vouches; a name-only account has nothing to verify
 	}
-	if err := u.Store.CreateUser(ctx, user); err != nil {
-		if errors.Is(err, store.ErrConflict) {
-			return store.User{}, ErrIdentityTaken
-		}
-		return store.User{}, err
-	}
-	u.audit(ctx, auditKind, svc.ID, user.ID, "method=password username="+display, "")
-	return user, nil
+	return u.insert(ctx, user, auditKind, "method=password username="+display, "")
 }
 
 // LoginPassword checks a username + password for a parked authorization.
@@ -200,9 +190,8 @@ func (u *Users) LoginPassword(ctx context.Context, svc store.Service, authzID, u
 		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "password", ip)
 		return store.User{}, "", ErrPasswordRejected
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, "", ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, "", err
 	}
 	if err := u.loginAllowed(ctx, svc, user, "password", ip); err != nil {
 		return store.User{}, "", err
@@ -242,7 +231,7 @@ func (u *Users) SetPassword(ctx context.Context, svc store.Service, userID, pass
 				return store.User{}, err
 			}
 		}
-		u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=password passkeys_removed="+itoa(len(keys)), ip)
+		u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=password passkeys_removed="+strconv.Itoa(len(keys)), ip)
 	}
 	u.audit(ctx, "user.password.set", svc.ID, user.ID, "", ip)
 	return user, nil
@@ -258,16 +247,4 @@ func (u *Users) convertToPasskey(ctx context.Context, svc store.Service, user st
 	}
 	u.audit(ctx, "user.method.converted", svc.ID, user.ID, "to=passkey", ip)
 	return user, nil
-}
-
-func itoa(n int) string {
-	if n == 0 {
-		return "0"
-	}
-	var b []byte
-	for n > 0 {
-		b = append([]byte{byte('0' + n%10)}, b...)
-		n /= 10
-	}
-	return string(b)
 }

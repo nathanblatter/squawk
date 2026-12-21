@@ -10,19 +10,19 @@ package oauth
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nathanblatter/squawk/internal/core"
 	"github.com/nathanblatter/squawk/internal/jwt"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -140,11 +140,11 @@ func (s *Server) Register(ctx context.Context, req RegisterRequest, ip string) (
 	if len(name) > 200 {
 		name = name[:200]
 	}
-	c := store.OAuthClient{ID: random("nbc_"), Name: name, AuthMethod: method, RedirectURIs: req.RedirectURIs, CreatedAt: s.Now()}
+	c := store.OAuthClient{ID: "nbc_" + secrets.Token(), Name: name, AuthMethod: method, RedirectURIs: req.RedirectURIs, CreatedAt: s.Now()}
 	secret := ""
 	if method != "none" {
-		secret = random("nbcs_")
-		c.SecretHash = core.HashSecret(secret)
+		secret = "nbcs_" + secrets.Token()
+		c.SecretHash = secrets.Hash(secret)
 	}
 	if err := s.Store.CreateOAuthClient(ctx, c); err != nil {
 		return store.OAuthClient{}, "", err
@@ -206,7 +206,7 @@ func (s *Server) BeginAuthorize(ctx context.Context, p AuthzParams, ip string) (
 	if err != nil {
 		return AuthzOutcome{}, err
 	}
-	if p.RedirectURI == "" || !contains(c.RedirectURIs, p.RedirectURI) {
+	if p.RedirectURI == "" || !slices.Contains(c.RedirectURIs, p.RedirectURI) {
 		return AuthzOutcome{}, oerr(400, "invalid_request", "redirect_uri is not registered for this client")
 	}
 	bounce := func(code, desc string) AuthzOutcome {
@@ -252,7 +252,7 @@ func (s *Server) BeginAuthorize(ctx context.Context, p AuthzParams, ip string) (
 		}
 	}
 	a := store.AuthzRequest{
-		ID: random(""), ClientID: c.ID, RedirectURI: p.RedirectURI, State: p.State, Scope: granted,
+		ID: secrets.Token(), ClientID: c.ID, RedirectURI: p.RedirectURI, State: p.State, Scope: granted,
 		Challenge: p.Challenge, Resource: p.Resource, ServiceID: svc.ID, Org: p.Org, ExpiresAt: s.Now().Add(AuthzTTL),
 	}
 	if err := s.Store.PutAuthzRequest(ctx, a); err != nil {
@@ -302,8 +302,8 @@ func (s *Server) CompleteForUser(ctx context.Context, authzID string, user store
 		// The user lacks a role for some requested scope: grant the intersection.
 		granted, _ = core.GrantScope("", intersect(strings.Fields(a.Scope), allowed))
 	}
-	code := random("nbac_")
-	if err := s.Store.CreateCode(ctx, core.HashSecret(code), store.Code{
+	code := "nbac_" + secrets.Token()
+	if err := s.Store.CreateCode(ctx, secrets.Hash(code), store.Code{
 		ClientID: a.ClientID, RedirectURI: a.RedirectURI, Challenge: a.Challenge, Scope: granted,
 		Subject: "usr:" + user.ID, ServiceID: a.ServiceID, Org: a.Org, OrgRole: orgRole, ExpiresAt: s.Now().Add(CodeTTL),
 	}); err != nil {
@@ -419,8 +419,8 @@ func (s *Server) completeForOwner(ctx context.Context, id, via, ip string) (stri
 	if a.Org != "" {
 		orgRole = OrgRoleAdmin
 	}
-	code := random("nbac_")
-	if err := s.Store.CreateCode(ctx, core.HashSecret(code), store.Code{
+	code := "nbac_" + secrets.Token()
+	if err := s.Store.CreateCode(ctx, secrets.Hash(code), store.Code{
 		ClientID: a.ClientID, RedirectURI: a.RedirectURI, Challenge: a.Challenge, Scope: a.Scope,
 		Subject: OwnerSubject, ServiceID: a.ServiceID, Org: a.Org, OrgRole: orgRole, ExpiresAt: s.Now().Add(CodeTTL),
 	}); err != nil {
@@ -499,7 +499,7 @@ func (s *Server) authenticateClient(ctx context.Context, req TokenRequest) (stor
 	}
 	if c.AuthMethod != "none" {
 		if c.SecretHash == "" || req.ClientSecret == "" ||
-			subtle.ConstantTimeCompare([]byte(core.HashSecret(req.ClientSecret)), []byte(c.SecretHash)) != 1 {
+			subtle.ConstantTimeCompare([]byte(secrets.Hash(req.ClientSecret)), []byte(c.SecretHash)) != 1 {
 			return store.OAuthClient{}, oerr(401, "invalid_client", "client authentication failed")
 		}
 	}
@@ -510,7 +510,7 @@ func (s *Server) exchangeCode(ctx context.Context, c store.OAuthClient, req Toke
 	if req.Code == "" || req.CodeVerifier == "" {
 		return TokenResponse{}, oerr(400, "invalid_request", "code and code_verifier are required")
 	}
-	row, err := s.Store.ConsumeCode(ctx, core.HashSecret(req.Code), s.Now())
+	row, err := s.Store.ConsumeCode(ctx, secrets.Hash(req.Code), s.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return TokenResponse{}, oerr(400, "invalid_grant", "code is invalid, expired, or already used")
 	}
@@ -521,14 +521,14 @@ func (s *Server) exchangeCode(ctx context.Context, c store.OAuthClient, req Toke
 		s.audit(ctx, "oauth.token.denied", "anonymous", row.ServiceID, "client="+c.ID+" code mismatch", ip)
 		return TokenResponse{}, oerr(400, "invalid_grant", "code does not match this client, redirect_uri, or code_verifier")
 	}
-	return s.mint(ctx, c.ID, row.ServiceID, row.Subject, row.Scope, row.Org, row.OrgRole, random(""), "oauth.token", ip)
+	return s.mint(ctx, c.ID, row.ServiceID, row.Subject, row.Scope, row.Org, row.OrgRole, secrets.Token(), "oauth.token", ip)
 }
 
 func (s *Server) refresh(ctx context.Context, c store.OAuthClient, req TokenRequest, ip string) (TokenResponse, error) {
 	if req.RefreshToken == "" {
 		return TokenResponse{}, oerr(400, "invalid_request", "refresh_token is required")
 	}
-	row, reused, err := s.Store.ConsumeRefresh(ctx, core.HashSecret(req.RefreshToken), s.Now())
+	row, reused, err := s.Store.ConsumeRefresh(ctx, secrets.Hash(req.RefreshToken), s.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return TokenResponse{}, oerr(400, "invalid_grant", "refresh token is invalid or expired")
 	}
@@ -609,9 +609,9 @@ func (s *Server) mint(ctx context.Context, clientID, serviceID, subject, scope, 
 	if err != nil {
 		return TokenResponse{}, fmt.Errorf("oauth: sign: %w", err)
 	}
-	refresh := random("nbrt_")
+	refresh := "nbrt_" + secrets.Token()
 	if err := s.Store.CreateRefresh(ctx, store.RefreshToken{
-		Hash: core.HashSecret(refresh), Family: family, ClientID: clientID, ServiceID: serviceID, Subject: subject, Scope: scope,
+		Hash: secrets.Hash(refresh), Family: family, ClientID: clientID, ServiceID: serviceID, Subject: subject, Scope: scope,
 		Org: org, OrgRole: orgRole, IssuedAt: now, ExpiresAt: now.Add(RefreshTTL),
 	}); err != nil {
 		return TokenResponse{}, err
@@ -629,7 +629,7 @@ func VerifyPKCE(verifier, challenge string) bool {
 		return false
 	}
 	sum := sha256.Sum256([]byte(verifier))
-	got := base64.RawURLEncoding.EncodeToString(sum[:])
+	got := secrets.B64(sum[:])
 	return subtle.ConstantTimeCompare([]byte(got), []byte(challenge)) == 1
 }
 
@@ -656,21 +656,4 @@ func (s *Server) audit(ctx context.Context, kind, actor, serviceID, detail, ip s
 	if err := s.Store.AppendAudit(ctx, e); err != nil {
 		s.Log.Error("audit write failed", "kind", kind, "err", err)
 	}
-}
-
-func contains(xs []string, x string) bool {
-	for _, v := range xs {
-		if v == x {
-			return true
-		}
-	}
-	return false
-}
-
-func random(prefix string) string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("oauth: crypto/rand failed: %v", err))
-	}
-	return prefix + base64.RawURLEncoding.EncodeToString(b[:])
 }

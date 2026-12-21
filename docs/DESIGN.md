@@ -489,6 +489,12 @@ locally with `make dev`. No framework; `net/http` with Go 1.22+ pattern routing.
   (locks that service's token endpoint), 20 failed passkey ceremonies per IP per 10 min.
   Successes are never throttled. The counter store failing open is deliberate: an outage of
   the table already stops everything else.
+- The address behind "per IP" and in audit rows comes from `internal/clientip`: the request's
+  `RemoteAddr`, which the Lambda adapter fills from API Gateway's `requestContext.http.sourceIp`
+  and `net/http` fills from the socket locally. `X-Forwarded-For` is not trusted: a caller can
+  send any value and the gateway only appends to it. It is read (last value only) solely when
+  `RemoteAddr` holds no address. Putting another proxy in front of the gateway would make every
+  caller appear as that proxy; revisit `clientip` before doing so.
 - `/admin/*` additionally refuses requests whose token is missing or wrong without revealing
   which. Admin actions are audited.
 - Lambda role has least privilege: the table, the signing keys, the queue, the SSM parameter.

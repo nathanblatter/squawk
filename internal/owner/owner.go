@@ -9,8 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,14 +23,15 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/ceremony"
+	"github.com/nathanblatter/squawk/internal/clientip"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
 const (
 	// SessionTTL is how long a console sign-in lasts (Nathan, 2026-10-15: 1 hour).
 	SessionTTL = time.Hour
-	// ChallengeTTL bounds a WebAuthn ceremony.
-	ChallengeTTL = 5 * time.Minute
 	// StepUpWindow is how recent a passkey assertion must be for a sensitive
 	// action (auth-service-17).
 	StepUpWindow = 5 * time.Minute
@@ -100,15 +99,7 @@ func RPIDFor(host string) string {
 func (o *Owner) RPID() string { return o.rpID }
 
 func newRP(rpID string, origins []string) (*webauthn.WebAuthn, error) {
-	wa, err := webauthn.New(&webauthn.Config{
-		RPID:          rpID,
-		RPDisplayName: rpID + " owner",
-		RPOrigins:     origins,
-		Timeouts: webauthn.TimeoutsConfig{
-			Login:        webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-			Registration: webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-		},
-	})
+	wa, err := ceremony.NewRP(rpID, rpID+" owner", origins)
 	if err != nil {
 		return nil, fmt.Errorf("owner: webauthn config: %w", err)
 	}
@@ -187,17 +178,7 @@ func (o *Owner) BeginRegistration(ctx context.Context) (*protocol.CredentialCrea
 	if err != nil {
 		return nil, "", err
 	}
-	exclude := make([]protocol.CredentialDescriptor, 0, len(u.creds))
-	for _, c := range u.creds {
-		exclude = append(exclude, c.Descriptor())
-	}
-	opts, sess, err := o.WA.BeginRegistration(u,
-		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey:      protocol.ResidentKeyRequirementRequired,
-			UserVerification: protocol.VerificationRequired,
-		}),
-		webauthn.WithExclusions(exclude),
-	)
+	opts, sess, err := o.WA.BeginRegistration(u, ceremony.RegistrationOptions(u.creds)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -224,18 +205,12 @@ func (o *Owner) FinishRegistration(ctx context.Context, challengeID, name string
 	if err != nil {
 		return store.Passkey{}, err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "Passkey"
-	}
-	if len(name) > 60 {
-		name = name[:60]
-	}
-	pk := store.Passkey{ID: b64(cred.ID), Name: name, CreatedAt: o.Now(), Data: data}
+	name = ceremony.PasskeyName(name)
+	pk := store.Passkey{ID: secrets.B64(cred.ID), Name: name, CreatedAt: o.Now(), Data: data}
 	if err := o.Store.PutPasskey(ctx, pk); err != nil {
 		return store.Passkey{}, err
 	}
-	o.audit(ctx, "passkey.register", "pk="+pk.ID+" name="+name, clientIP(r))
+	o.audit(ctx, "passkey.register", "pk="+pk.ID+" name="+name, clientip.From(r))
 	pk.Data = nil
 	return pk, nil
 }
@@ -260,7 +235,7 @@ func (o *Owner) BeginLogin(ctx context.Context) (*protocol.CredentialAssertion, 
 // FinishLogin verifies the assertion and opens a session. The returned token
 // is the cookie value; only its hash is stored.
 func (o *Owner) FinishLogin(ctx context.Context, challengeID string, r *http.Request) (token string, expires time.Time, err error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	sess, err := o.loadChallenge(ctx, challengeID)
 	if err != nil {
 		return "", time.Time{}, err
@@ -281,7 +256,7 @@ func (o *Owner) FinishLogin(ctx context.Context, challengeID string, r *http.Req
 // passkeys with the given relying party, persists the sign counter and
 // returns the passkey id. Failures are audited under deniedKind.
 func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess webauthn.SessionData, r *http.Request, deniedKind string) (string, error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	u, keys, err := o.loadUser(ctx)
 	if err != nil {
 		return "", err
@@ -303,11 +278,11 @@ func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess
 		return "", ErrCeremony
 	}
 	if cred.Authenticator.CloneWarning {
-		o.audit(ctx, deniedKind, "clone warning on pk="+b64(cred.ID), ip)
+		o.audit(ctx, deniedKind, "clone warning on pk="+secrets.B64(cred.ID), ip)
 		return "", ErrCeremony
 	}
 	for _, k := range keys {
-		if k.ID == b64(cred.ID) {
+		if k.ID == secrets.B64(cred.ID) {
 			data, err := json.Marshal(cred)
 			if err != nil {
 				return "", err
@@ -318,7 +293,7 @@ func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess
 			}
 		}
 	}
-	return b64(cred.ID), nil
+	return secrets.B64(cred.ID), nil
 }
 
 // ── owner sign-in on a product's login page ────────────────────────────────
@@ -368,15 +343,15 @@ func (o *Owner) FinishLoginFor(ctx context.Context, svc store.Service, challenge
 	if err != nil {
 		return "", err
 	}
-	o.audit(ctx, "owner.login", "pk="+pk+" service="+svc.ID, clientIP(r))
+	o.audit(ctx, "owner.login", "pk="+pk+" service="+svc.ID, clientip.From(r))
 	return ch.AuthzID, nil
 }
 
 func (o *Owner) openSession(ctx context.Context, method, ip string) (string, time.Time, error) {
-	token := randomToken()
+	token := secrets.Token()
 	now := o.Now()
 	expires := now.Add(SessionTTL)
-	sess := store.Session{Hash: hash(token), CreatedAt: now, ExpiresAt: expires, IP: ip, Method: method}
+	sess := store.Session{Hash: secrets.Hash(token), CreatedAt: now, ExpiresAt: expires, IP: ip, Method: method}
 	if method == "passkey" {
 		sess.VerifiedAt = now // a login is itself a fresh assertion
 	}
@@ -399,7 +374,7 @@ func (o *Owner) BeginStepUp(ctx context.Context) (*protocol.CredentialAssertion,
 
 // FinishStepUp verifies the assertion and refreshes the session's VerifiedAt.
 func (o *Owner) FinishStepUp(ctx context.Context, challengeID, sessionToken string, r *http.Request) error {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	sess, err := o.loadChallenge(ctx, challengeID)
 	if err != nil {
 		return err
@@ -408,7 +383,7 @@ func (o *Owner) FinishStepUp(ctx context.Context, challengeID, sessionToken stri
 	if err != nil {
 		return err
 	}
-	if err := o.Store.TouchSessionVerified(ctx, hash(sessionToken), o.Now()); err != nil {
+	if err := o.Store.TouchSessionVerified(ctx, secrets.Hash(sessionToken), o.Now()); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrSessionInvalid
 		}
@@ -455,7 +430,7 @@ func (o *Owner) GenerateRecoveryCodes(ctx context.Context, ip string) ([]string,
 	for len(codes) < RecoveryCodeCount {
 		c := recoveryCode()
 		codes = append(codes, c)
-		hashes = append(hashes, hash(normalizeRecovery(c)))
+		hashes = append(hashes, secrets.Hash(normalizeRecovery(c)))
 	}
 	if err := o.Store.ReplaceRecoveryCodes(ctx, hashes, o.Now()); err != nil {
 		return nil, err
@@ -472,7 +447,7 @@ func (o *Owner) RecoverLogin(ctx context.Context, code, ip string) (token string
 		o.audit(ctx, "recovery.denied", "malformed code", ip)
 		return "", time.Time{}, ErrRecoveryInvalid
 	}
-	err = o.Store.ConsumeRecoveryCode(ctx, hash(norm), o.Now())
+	err = o.Store.ConsumeRecoveryCode(ctx, secrets.Hash(norm), o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		o.audit(ctx, "recovery.denied", "unknown or used code", ip)
 		return "", time.Time{}, ErrRecoveryInvalid
@@ -515,7 +490,7 @@ func (o *Owner) ValidateSession(ctx context.Context, token string) (store.Sessio
 	if token == "" {
 		return store.Session{}, ErrSessionInvalid
 	}
-	s, err := o.Store.GetSession(ctx, hash(token), o.Now())
+	s, err := o.Store.GetSession(ctx, secrets.Hash(token), o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Session{}, ErrSessionInvalid
 	}
@@ -548,7 +523,7 @@ func (o *Owner) Logout(ctx context.Context, token string) error {
 	if token == "" {
 		return nil
 	}
-	return o.Store.DeleteSession(ctx, hash(token))
+	return o.Store.DeleteSession(ctx, secrets.Hash(token))
 }
 
 // challenge is what a CHALLENGE# row holds for the owner: the WebAuthn session
@@ -566,12 +541,8 @@ func (o *Owner) saveChallenge(ctx context.Context, sess *webauthn.SessionData) (
 }
 
 func (o *Owner) saveChallengeFor(ctx context.Context, ch challenge) (string, error) {
-	data, err := json.Marshal(ch)
-	if err != nil {
-		return "", err
-	}
-	id := randomToken()
-	return id, o.Store.PutChallenge(ctx, id, data, o.Now().Add(ChallengeTTL))
+	id := secrets.Token()
+	return id, ceremony.Save(ctx, o.Store, id, ch, o.Now().Add(ceremony.TTL))
 }
 
 // loadChallenge consumes a console ceremony's challenge.
@@ -587,21 +558,11 @@ func (o *Owner) loadChallenge(ctx context.Context, id string) (webauthn.SessionD
 }
 
 func (o *Owner) loadChallengeFor(ctx context.Context, id string) (challenge, error) {
-	if id == "" {
-		return challenge{}, ErrCeremony
-	}
-	data, err := o.Store.ConsumeChallenge(ctx, id, o.Now())
+	ch, err := ceremony.Load[challenge](ctx, o.Store, id, o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return challenge{}, ErrCeremony
 	}
-	if err != nil {
-		return challenge{}, err
-	}
-	var ch challenge
-	if err := json.Unmarshal(data, &ch); err != nil {
-		return challenge{}, ErrCeremony
-	}
-	return ch, nil
+	return ch, err
 }
 
 func (o *Owner) audit(ctx context.Context, kind, detail, ip string) {
@@ -609,34 +570,4 @@ func (o *Owner) audit(ctx context.Context, kind, detail, ip string) {
 	if err := o.Store.AppendAudit(ctx, e); err != nil {
 		o.Log.Error("audit write failed", "kind", kind, "err", err)
 	}
-}
-
-func hash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
-
-func randomToken() string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("owner: crypto/rand failed: %v", err))
-	}
-	return b64(b[:])
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
-	}
-	return host
 }

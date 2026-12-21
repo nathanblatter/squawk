@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 )
 
@@ -71,13 +72,13 @@ func Sign(ctx context.Context, s signer.Signer, c Claims) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	signingInput := b64(hdr) + "." + b64(body)
+	signingInput := secrets.B64(hdr) + "." + secrets.B64(body)
 	digest := sha256.Sum256([]byte(signingInput))
 	sig, err := s.Sign(ctx, digest[:])
 	if err != nil {
 		return "", err
 	}
-	return signingInput + "." + b64(sig), nil
+	return signingInput + "." + secrets.B64(sig), nil
 }
 
 // Verify checks structure, signature, time bounds, issuer and audience.
@@ -160,13 +161,11 @@ func BuildJWKS(ring *signer.Ring) JWKS {
 		}
 		out.Keys = append(out.Keys, JWK{
 			Kty: "EC", Crv: "P-256", Kid: s.KeyID(), Use: "sig", Alg: "ES256",
-			X: b64(pt[1:33]), Y: b64(pt[33:65]),
+			X: secrets.B64(pt[1:33]), Y: secrets.B64(pt[33:65]),
 		})
 	}
 	return out
 }
-
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
 func unb64(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
 
@@ -175,5 +174,5 @@ func randomID() string {
 	if _, err := rand.Read(b[:]); err != nil {
 		panic(fmt.Sprintf("jwt: crypto/rand failed: %v", err))
 	}
-	return b64(b[:])
+	return secrets.B64(b[:])
 }

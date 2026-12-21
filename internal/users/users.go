@@ -9,8 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base32"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +23,9 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/go-webauthn/webauthn/webauthn"
 
+	"github.com/nathanblatter/squawk/internal/ceremony"
+	"github.com/nathanblatter/squawk/internal/clientip"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -40,9 +41,6 @@ const (
 	CodeAttempts = 5
 	// SeenIPTTL is how long a sign-in address stays "known" for new-login alerts.
 	SeenIPTTL = 90 * 24 * time.Hour
-
-	// ChallengeTTL bounds a WebAuthn ceremony.
-	ChallengeTTL = 5 * time.Minute
 )
 
 var (
@@ -104,13 +102,7 @@ func (u *Users) webauthnFor(svc store.Service) (*webauthn.WebAuthn, error) {
 	if wa, ok := u.wa[key]; ok {
 		return wa, nil
 	}
-	wa, err := webauthn.New(&webauthn.Config{
-		RPID: svc.RPID, RPDisplayName: svc.Name, RPOrigins: svc.Origins,
-		Timeouts: webauthn.TimeoutsConfig{
-			Login:        webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-			Registration: webauthn.TimeoutConfig{Enforce: true, Timeout: ChallengeTTL, TimeoutUVD: ChallengeTTL},
-		},
-	})
+	wa, err := ceremony.NewRP(svc.RPID, svc.Name, svc.Origins)
 	if err != nil {
 		return nil, fmt.Errorf("users: webauthn config for %s: %w", svc.Slug, err)
 	}
@@ -162,18 +154,56 @@ func (u *Users) newUser(ctx context.Context, svc store.Service, method, email, n
 		identity = emailCode + email
 	}
 	user := store.User{
-		ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: method, Identity: identity,
+		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: method, Identity: identity,
 		Email: email, Name: strings.TrimSpace(name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 		EmailVerified: verified,
 	}
+	return u.insert(ctx, user, auditKind, "method="+method, "")
+}
+
+// insert stores a new account and audits it; a taken identity is
+// ErrIdentityTaken.
+func (u *Users) insert(ctx context.Context, user store.User, auditKind, detail, ip string) (store.User, error) {
 	if err := u.Store.CreateUser(ctx, user); err != nil {
 		if errors.Is(err, store.ErrConflict) {
 			return store.User{}, ErrIdentityTaken
 		}
 		return store.User{}, err
 	}
-	u.audit(ctx, auditKind, svc.ID, user.ID, "method="+method, "")
+	u.audit(ctx, auditKind, user.ServiceID, user.ID, detail, ip)
 	return user, nil
+}
+
+// rolesFor gives a new account its roles: the requested ones when given (each
+// must be defined on the service), otherwise the service's defaults.
+func rolesFor(svc store.Service, requested []string) ([]string, error) {
+	if requested == nil {
+		return append([]string(nil), svc.DefaultRoles...), nil
+	}
+	for _, r := range requested {
+		if _, ok := svc.Roles[r]; !ok {
+			return nil, ErrInvalidRole
+		}
+	}
+	return append([]string(nil), requested...), nil
+}
+
+// requireActive refuses a disabled account's sign-in and audits the refusal.
+func (u *Users) requireActive(ctx context.Context, svc store.Service, user store.User, ip string) error {
+	if user.Status != "active" {
+		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
+		return ErrDisabled
+	}
+	return nil
+}
+
+// appAddress is where a person signs in to the product, for emails: the
+// origin of its login page, or its name when that is not a URL.
+func appAddress(svc store.Service) string {
+	if o, err := url.Parse(svc.LoginURL); err == nil && o.Host != "" {
+		return o.Scheme + "://" + o.Host
+	}
+	return svc.Name
 }
 
 // Get fetches a user of a service.
@@ -404,16 +434,7 @@ func (u *Users) beginRegisterFor(ctx context.Context, svc store.Service, user st
 	if err != nil {
 		return nil, "", err
 	}
-	exclude := make([]protocol.CredentialDescriptor, 0, len(w.creds))
-	for _, c := range w.creds {
-		exclude = append(exclude, c.Descriptor())
-	}
-	opts, sess, err := wa.BeginRegistration(w,
-		webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
-			ResidentKey: protocol.ResidentKeyRequirementRequired, UserVerification: protocol.VerificationRequired,
-		}),
-		webauthn.WithExclusions(exclude),
-	)
+	opts, sess, err := wa.BeginRegistration(w, ceremony.RegistrationOptions(w.creds)...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -450,30 +471,24 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 	if err != nil {
 		return store.UserPasskey{}, "", err
 	}
-	name = strings.TrimSpace(name)
-	if name == "" {
-		name = "Passkey"
-	}
-	if len(name) > 60 {
-		name = name[:60]
-	}
+	name = ceremony.PasskeyName(name)
 	if ch.InviteID != "" {
 		// The link is spent here, before the credential is stored: of two people
 		// racing on one invite, exactly one gets a passkey.
 		inv, err := u.takeInvite(ctx, svc, ch.InviteID)
 		if err != nil || inv.UserID != user.ID {
-			u.audit(ctx, "user.invite.denied", svc.ID, user.ID, "spent or revoked during registration", clientIP(r))
+			u.audit(ctx, "user.invite.denied", svc.ID, user.ID, "spent or revoked during registration", clientip.From(r))
 			return store.UserPasskey{}, "", ErrCeremony
 		}
-		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientIP(r))
+		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientip.From(r))
 	}
-	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: b64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
+	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: secrets.B64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
 	if err := u.Store.PutUserPasskey(ctx, pk); err != nil {
 		return store.UserPasskey{}, "", err
 	}
-	u.audit(ctx, "user.passkey.register", svc.ID, user.ID, "pk="+pk.ID, clientIP(r))
+	u.audit(ctx, "user.passkey.register", svc.ID, user.ID, "pk="+pk.ID, clientip.From(r))
 	if user.Method == MethodPassword {
-		if user, err = u.convertToPasskey(ctx, svc, user, clientIP(r)); err != nil {
+		if user, err = u.convertToPasskey(ctx, svc, user, clientip.From(r)); err != nil {
 			return store.UserPasskey{}, "", err
 		}
 	}
@@ -482,8 +497,8 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 		if ch.InviteID != "" {
 			how = "passkey invite"
 		}
-		u.audit(ctx, "user.login", svc.ID, user.ID, how, clientIP(r))
-		u.noteLogin(ctx, svc, user, "new passkey", clientIP(r))
+		u.audit(ctx, "user.login", svc.ID, user.ID, how, clientip.From(r))
+		u.noteLogin(ctx, svc, user, "new passkey", clientip.From(r))
 	}
 	pk.Data = nil
 	return pk, ch.AuthzID, nil
@@ -507,7 +522,7 @@ func (u *Users) BeginLoginPasskey(ctx context.Context, svc store.Service, authzI
 // FinishLoginPasskey verifies the assertion and returns the user plus the
 // authz id the ceremony was started for.
 func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, challengeID string, r *http.Request) (store.User, string, error) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ch, err := u.loadChallenge(ctx, challengeID)
 	if err != nil || ch.ServiceID != svc.ID {
 		return store.User{}, "", ErrCeremony
@@ -519,7 +534,7 @@ func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, chall
 	var matched store.User
 	var matchedKey store.UserPasskey
 	handler := func(rawID, userHandle []byte) (webauthn.User, error) {
-		pk, err := u.Store.GetUserPasskeyByCred(ctx, svc.ID, b64(rawID))
+		pk, err := u.Store.GetUserPasskeyByCred(ctx, svc.ID, secrets.B64(rawID))
 		if err != nil {
 			return nil, errors.New("unknown credential")
 		}
@@ -610,17 +625,13 @@ func (u *Users) LoginGoogle(ctx context.Context, svc store.Service, g GoogleIden
 			return store.User{}, ErrSignupClosed
 		}
 		user = store.User{
-			ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: MethodGoogle, Identity: identity,
+			ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodGoogle, Identity: identity,
 			Email: email, Name: strings.TrimSpace(g.Name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 			EmailVerified: true, // Google asserted email_verified
 		}
-		if err := u.Store.CreateUser(ctx, user); err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				return store.User{}, ErrIdentityTaken
-			}
+		if user, err = u.insert(ctx, user, "user.create", "method=google", ip); err != nil {
 			return store.User{}, err
 		}
-		u.audit(ctx, "user.create", svc.ID, user.ID, "method=google", ip)
 	case err != nil:
 		return store.User{}, err
 	}
@@ -628,9 +639,8 @@ func (u *Users) LoginGoogle(ctx context.Context, svc store.Service, g GoogleIden
 }
 
 func (u *Users) finishGoogle(ctx context.Context, svc store.Service, user store.User, ip string) (store.User, error) {
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, err
 	}
 	u.audit(ctx, "user.login", svc.ID, user.ID, "google", ip)
 	u.noteLogin(ctx, svc, user, "Google", ip)
@@ -666,12 +676,8 @@ func (u *Users) noteLogin(ctx context.Context, svc store.Service, user store.Use
 		u.audit(ctx, "user.login.alert_suppressed", svc.ID, user.ID, "rate limit", ip)
 		return
 	}
-	app := svc.Name
-	if o, err := url.Parse(svc.LoginURL); err == nil && o.Host != "" {
-		app = o.Scheme + "://" + o.Host
-	}
 	text := fmt.Sprintf("Someone just signed in to your %s account.\n\nWhen:   %s\nHow:    %s\nFrom:   %s\n\nIf this was you, there is nothing to do.\nIf it wasn't, sign in at %s, sign out everywhere from your account settings, and change how you sign in.",
-		svc.Name, now.UTC().Format("2006-01-02 15:04 UTC"), how, ip, app)
+		svc.Name, now.UTC().Format("2006-01-02 15:04 UTC"), how, ip, appAddress(svc))
 	if err := u.Mail.Send(ctx, user.Email, fmt.Sprintf("New sign-in to %s", svc.Name), text); err != nil {
 		u.Log.Error("login alert email failed", "user", user.ID, "err", err)
 		return
@@ -732,9 +738,8 @@ func (u *Users) FinishActivatePasskey(ctx context.Context, svc store.Service, ch
 	if err != nil {
 		return nil, "", store.User{}, err
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return nil, "", store.User{}, ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return nil, "", store.User{}, err
 	}
 	if !user.EmailVerified {
 		user.EmailVerified = true
@@ -827,9 +832,8 @@ func (u *Users) FinishLoginEmail(ctx context.Context, svc store.Service, challen
 	case err != nil:
 		return store.User{}, "", err
 	}
-	if user.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, user.ID, "disabled", ip)
-		return store.User{}, "", ErrDisabled
+	if err := u.requireActive(ctx, svc, user, ip); err != nil {
+		return store.User{}, "", err
 	}
 	u.audit(ctx, "user.login", svc.ID, user.ID, "email", ip)
 	u.noteLogin(ctx, svc, user, "email code", ip)
@@ -885,7 +889,7 @@ func (u *Users) FinishVerifyEmail(ctx context.Context, svc store.Service, userID
 // it. bodyFmt has one %s for the code.
 func (u *Users) sendCode(ctx context.Context, svc store.Service, c challengeData, subject, bodyFmt string) (string, error) {
 	code := randomDigits(6)
-	id := "u" + randomToken()
+	id := "u" + secrets.Token()
 	c.CodeHash = hashCode(id, code)
 	c.Expires = u.Now().Add(CodeTTL)
 	if err := u.putChallenge(ctx, id, c, c.Expires); err != nil {
@@ -921,7 +925,7 @@ func (u *Users) checkCode(ctx context.Context, svc store.Service, challengeID, k
 
 func hashCode(challengeID, code string) string {
 	sum := sha256.Sum256([]byte(challengeID + ":" + code))
-	return b64(sum[:])
+	return secrets.B64(sum[:])
 }
 
 // randomDigits returns n uniformly random decimal digits.
@@ -960,34 +964,20 @@ type challengeData struct {
 }
 
 func (u *Users) saveChallenge(ctx context.Context, c challengeData) (string, error) {
-	id := "u" + randomToken()
-	return id, u.putChallenge(ctx, id, c, u.Now().Add(ChallengeTTL))
+	id := "u" + secrets.Token()
+	return id, u.putChallenge(ctx, id, c, u.Now().Add(ceremony.TTL))
 }
 
 func (u *Users) putChallenge(ctx context.Context, id string, c challengeData, expires time.Time) error {
-	data, err := json.Marshal(c)
-	if err != nil {
-		return err
-	}
-	return u.Store.PutChallenge(ctx, id, data, expires)
+	return ceremony.Save(ctx, u.Store, id, c, expires)
 }
 
 func (u *Users) loadChallenge(ctx context.Context, id string) (challengeData, error) {
-	if id == "" {
-		return challengeData{}, ErrCeremony
-	}
-	data, err := u.Store.ConsumeChallenge(ctx, id, u.Now())
+	c, err := ceremony.Load[challengeData](ctx, u.Store, id, u.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return challengeData{}, ErrCeremony
 	}
-	if err != nil {
-		return challengeData{}, err
-	}
-	var c challengeData
-	if err := json.Unmarshal(data, &c); err != nil {
-		return challengeData{}, ErrCeremony
-	}
-	return c, nil
+	return c, err
 }
 
 // SaveGoogleState parks the authz id behind a random state for the Google
@@ -1028,54 +1018,4 @@ func normalizeEmail(s string) (string, error) {
 		return "", ErrInvalidEmail
 	}
 	return s, nil
-}
-
-// ValidLoginURL accepts absolute https URLs (http for localhost dev).
-func ValidLoginURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Fragment != "" {
-		return false
-	}
-	return u.Scheme == "https" || (u.Scheme == "http" && u.Hostname() == "localhost")
-}
-
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
-
-func randomToken() string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
-	}
-	return base64.RawURLEncoding.EncodeToString(b[:])
-}
-
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-func randomBase32(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
-	}
-	return strings.ToLower(b32.EncodeToString(buf))[:n]
-}
-
-func clientIP(r *http.Request) string {
-	if r == nil {
-		return ""
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first, _, _ := strings.Cut(xff, ",")
-		return strings.TrimSpace(first)
-	}
-	host := r.RemoteAddr
-	if i := strings.LastIndex(host, ":"); i > 0 {
-		host = host[:i]
-	}
-	return host
-}
-
-// Hash is exported for tests that need the identity key format.
-func Hash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return base64.RawURLEncoding.EncodeToString(sum[:])
 }

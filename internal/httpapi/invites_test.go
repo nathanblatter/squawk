@@ -1,51 +1,23 @@
 package httpapi
 
 import (
-	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
-	"github.com/fxamacker/cbor/v2"
+	"github.com/nathanblatter/squawk/internal/watest"
 )
 
-// noneAttestation is what a browser posts after navigator.credentials.create:
-// a fresh ES256 credential, "none" attestation, user present and verified.
+// noneAttestation is what a browser posts after navigator.credentials.create
+// for the creation options an endpoint returned.
 func noneAttestation(t *testing.T, options any, origin string) string {
 	t.Helper()
-	enc := base64.RawURLEncoding.EncodeToString
 	pk := options.(map[string]any)["publicKey"].(map[string]any)
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	x, y := key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32))
-	cose, _ := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
-	credID := make([]byte, 16)
-	_, _ = rand.Read(credID)
-	rp := sha256.Sum256([]byte(pk["rp"].(map[string]any)["id"].(string)))
-	var auth bytes.Buffer
-	auth.Write(rp[:])
-	auth.WriteByte(0x45)
-	auth.Write(make([]byte, 4+16))
-	_ = binary.Write(&auth, binary.BigEndian, uint16(len(credID)))
-	auth.Write(credID)
-	auth.Write(cose)
-	obj, _ := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": auth.Bytes()})
-	client, _ := json.Marshal(map[string]any{"type": "webauthn.create", "challenge": pk["challenge"], "origin": origin})
-	body, _ := json.Marshal(map[string]any{
-		"id": enc(credID), "rawId": enc(credID), "type": "public-key",
-		"response": map[string]any{"clientDataJSON": enc(client), "attestationObject": enc(obj)},
-	})
-	return string(body)
+	return string(watest.Attestation(t, pk["rp"].(map[string]any)["id"].(string), pk["challenge"].(string), origin))
 }
 
 // TestPasskeyInviteHTTP: on an invite-only pool the product mints a link for a

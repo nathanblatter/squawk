@@ -28,6 +28,7 @@ import (
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
@@ -108,7 +109,7 @@ func build(ctx context.Context, log *slog.Logger) (http.Handler, config.Config, 
 	adminHash := ""
 	switch {
 	case cfg.AdminToken != "":
-		adminHash = core.HashSecret(cfg.AdminToken)
+		adminHash = secrets.Hash(cfg.AdminToken)
 	case cfg.AdminTokenHashParam != "":
 		if adminHash, err = readParam(cfg.AdminTokenHashParam); err != nil {
 			return nil, cfg, err

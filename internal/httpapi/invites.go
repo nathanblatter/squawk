@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
 	"github.com/nathanblatter/squawk/internal/users"
 )
@@ -91,15 +92,14 @@ func (s *Server) redeemPasskeyInvite(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	if in.LoginChallenge != "" && !s.pendingFor(w, r, svc, in.LoginChallenge) {
 		return
 	}
-	opts, chID, user, err := s.Users.RedeemPasskeyInvite(r.Context(), svc, in.Token, in.LoginChallenge, clientIP(r))
+	opts, chID, user, err := s.Users.RedeemPasskeyInvite(r.Context(), svc, in.Token, in.LoginChallenge, clientip.From(r))
 	if errors.Is(err, users.ErrInviteRejected) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 	}

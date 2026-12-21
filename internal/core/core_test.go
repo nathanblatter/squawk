@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 	"github.com/nathanblatter/squawk/internal/store"
 )
@@ -51,7 +52,7 @@ func TestServiceLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(raw, "nbk_"+cred.ID+"_") || cred.Hash != HashSecret(raw) || !strings.HasSuffix(raw, cred.Last4) {
+	if !strings.HasPrefix(raw, "nbk_"+cred.ID+"_") || cred.Hash != secrets.Hash(raw) || !strings.HasSuffix(raw, cred.Last4) {
 		t.Fatalf("credential shape: %s %+v", raw, cred)
 	}
 	if _, _, err := c.MintCredential(ctx, "svc_missing", admin); !errors.Is(err, ErrServiceNotFound) {

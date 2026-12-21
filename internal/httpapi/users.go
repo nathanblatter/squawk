@@ -1,14 +1,14 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
-	"github.com/nathanblatter/squawk/internal/core"
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
@@ -158,16 +158,8 @@ func (s *Server) createUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 201, userJSON(u))
 }
 
-func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
-	svc, ok := s.callerService(w, r)
-	if !ok {
-		return
-	}
-	limit := 50
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 200 {
-		limit = n
-	}
-	list, next, err := s.Users.List(r.Context(), svc.ID, limit, r.URL.Query().Get("cursor"))
+func (s *Server) writeUserList(w http.ResponseWriter, r *http.Request, serviceID string) {
+	list, next, err := s.Users.List(r.Context(), serviceID, pageLimit(r), r.URL.Query().Get("cursor"))
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -177,6 +169,14 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		out = append(out, userJSON(u))
 	}
 	writeJSON(w, 200, map[string]any{"users": out, "next": next})
+}
+
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
+	svc, ok := s.callerService(w, r)
+	if !ok {
+		return
+	}
+	s.writeUserList(w, r, svc.ID)
 }
 
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request) {
@@ -302,7 +302,7 @@ func (s *Server) userPasskeyFinish(w http.ResponseWriter, r *http.Request) {
 		if s.userFail(w, err) {
 			return
 		}
-		loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientIP(r))
+		loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientip.From(r))
 		if errors.Is(err, store.ErrNotFound) {
 			writeJSON(w, 404, map[string]string{"error": "not_found", "detail": "login_challenge expired; the passkey is registered, sign in again"})
 			return
@@ -372,9 +372,8 @@ func (s *Server) loginPasskeyFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	user, authzID, err := s.Users.FinishLoginPasskey(r.Context(), svc, r.URL.Query().Get("challenge"), r)
@@ -386,7 +385,7 @@ func (s *Server) loginPasskeyFinish(w http.ResponseWriter, r *http.Request) {
 	if s.userFail(w, err) {
 		return
 	}
-	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientIP(r))
+	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientip.From(r))
 	if s.completeFail(w, err) {
 		return
 	}
@@ -432,9 +431,8 @@ func (s *Server) loginOwnerFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	authzID, err := s.Owner.FinishLoginFor(r.Context(), svc, r.URL.Query().Get("challenge"), r)
@@ -447,7 +445,7 @@ func (s *Server) loginOwnerFinish(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	loc, err := s.OAuth.CompleteForOwner(r.Context(), authzID, clientIP(r))
+	loc, err := s.OAuth.CompleteForOwner(r.Context(), authzID, clientip.From(r))
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, 404, map[string]string{"error": "not_found", "detail": "login_challenge expired; start over"})
 		return
@@ -507,9 +505,8 @@ func (s *Server) googleCallback(w http.ResponseWriter, r *http.Request) {
 		backToLogin("google_" + strings.TrimSpace(q.Get("error")))
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	identity, err := s.Google.Exchange(r.Context(), q.Get("code"))
@@ -519,7 +516,7 @@ func (s *Server) googleCallback(w http.ResponseWriter, r *http.Request) {
 		backToLogin("google_exchange_failed")
 		return
 	}
-	user, err := s.Users.LoginGoogle(r.Context(), svc, identity, clientIP(r))
+	user, err := s.Users.LoginGoogle(r.Context(), svc, identity, clientip.From(r))
 	switch {
 	case errors.Is(err, users.ErrDisabled):
 		backToLogin("account_disabled")
@@ -534,7 +531,7 @@ func (s *Server) googleCallback(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientIP(r))
+	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientip.From(r))
 	if errors.Is(err, store.ErrNotFound) {
 		backToLogin("expired")
 		return
@@ -561,27 +558,16 @@ func (s *Server) setLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc, err := s.Core.SetLogin(r.Context(), r.PathValue("id"), in.LoginURL, in.RPID, in.Origins, in.DefaultRoles, in.OpenSignup, s.actor(r))
-	switch {
-	case errors.Is(err, core.ErrInvalidLogin):
-		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": err.Error()})
-	case errors.Is(err, core.ErrServiceNotFound):
-		writeJSON(w, 404, map[string]string{"error": "not_found"})
-	case err != nil:
-		s.fail(w, err)
-	default:
-		writeJSON(w, 200, serviceJSON(svc))
+	if s.coreFail(w, err) {
+		return
 	}
+	writeJSON(w, 200, serviceJSON(svc))
 }
 
 // adminService loads the service named in the path for the owner's user routes.
 func (s *Server) adminService(w http.ResponseWriter, r *http.Request) (store.Service, bool) {
 	svc, err := s.Core.GetService(r.Context(), r.PathValue("id"))
-	if errors.Is(err, core.ErrServiceNotFound) {
-		writeJSON(w, 404, map[string]string{"error": "not_found"})
-		return store.Service{}, false
-	}
-	if err != nil {
-		s.fail(w, err)
+	if s.coreFail(w, err) {
 		return store.Service{}, false
 	}
 	return svc, true
@@ -638,17 +624,16 @@ func (s *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
 	if !s.pendingFor(w, r, svc, in.LoginChallenge) {
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
 	userKey := "login:user:" + svc.ID + "#" + strings.ToLower(strings.TrimSpace(in.Username))
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginUser, userKey) {
 		tooMany(w, ratelimit.LoginUser)
 		return
 	}
-	user, authzID, err := s.Users.LoginPassword(r.Context(), svc, in.LoginChallenge, in.Username, in.Password, clientIP(r))
+	user, authzID, err := s.Users.LoginPassword(r.Context(), svc, in.LoginChallenge, in.Username, in.Password, clientip.From(r))
 	if errors.Is(err, users.ErrPasswordRejected) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 		s.Limit.Fail(r.Context(), ratelimit.LoginUser, userKey)
@@ -656,7 +641,7 @@ func (s *Server) loginPassword(w http.ResponseWriter, r *http.Request) {
 	if s.userFail(w, err) {
 		return
 	}
-	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientIP(r))
+	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientip.From(r))
 	if s.completeFail(w, err) {
 		return
 	}
@@ -671,7 +656,7 @@ func (s *Server) writeSetPassword(w http.ResponseWriter, r *http.Request, svc st
 	if !readJSON(w, r, &in) {
 		return
 	}
-	u, err := s.Users.SetPassword(r.Context(), svc, userID, in.Password, in.PasswordHash, clientIP(r))
+	u, err := s.Users.SetPassword(r.Context(), svc, userID, in.Password, in.PasswordHash, clientip.From(r))
 	if s.userFail(w, err) {
 		return
 	}
@@ -699,27 +684,37 @@ func (s *Server) adminListUsers(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	limit := 50
-	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 200 {
-		limit = n
-	}
-	list, next, err := s.Users.List(r.Context(), svc.ID, limit, r.URL.Query().Get("cursor"))
-	if err != nil {
-		s.fail(w, err)
-		return
-	}
-	out := make([]map[string]any, 0, len(list))
-	for _, u := range list {
-		out = append(out, userJSON(u))
-	}
-	writeJSON(w, 200, map[string]any{"users": out, "next": next})
+	s.writeUserList(w, r, svc.ID)
 }
 
 // ── email codes ────────────────────────────────────────────────────────────
 
-// loginEmailBegin mails a sign-in code for a parked authorization. Sends are
-// capped per address and per IP so a stranger cannot turn us into a spam cannon.
-func (s *Server) loginEmailBegin(w http.ResponseWriter, r *http.Request) {
+// sendCode runs an email-code send under the caps that stop a stranger from
+// turning us into a spam cannon: per address (or account) and per IP. send is
+// called only when both allow it, and a successful send counts against both.
+func (s *Server) sendCode(w http.ResponseWriter, r *http.Request, addrKey string, send func(ip string) (string, error)) {
+	ip := clientip.From(r)
+	ipKey := "email:ip:" + ip
+	if !s.Limit.Allow(r.Context(), ratelimit.EmailSend, addrKey) {
+		tooMany(w, ratelimit.EmailSend)
+		return
+	}
+	if !s.Limit.Allow(r.Context(), ratelimit.EmailSendIP, ipKey) {
+		tooMany(w, ratelimit.EmailSendIP)
+		return
+	}
+	chID, err := send(ip)
+	if s.userFail(w, err) {
+		return
+	}
+	s.Limit.Fail(r.Context(), ratelimit.EmailSend, addrKey)
+	s.Limit.Fail(r.Context(), ratelimit.EmailSendIP, ipKey)
+	writeJSON(w, 200, map[string]any{"challenge_id": chID, "expires_in": int(users.CodeTTL.Seconds())})
+}
+
+// loginCodeBegin is the shared body of the two "mail a code for this parked
+// authorization" endpoints; begin is the users-package call that sends it.
+func (s *Server) loginCodeBegin(w http.ResponseWriter, r *http.Request, begin func(ctx context.Context, svc store.Service, authzID, email, ip string) (string, error)) {
 	svc, ok := s.callerService(w, r)
 	if !ok {
 		return
@@ -734,23 +729,14 @@ func (s *Server) loginEmailBegin(w http.ResponseWriter, r *http.Request) {
 	if !s.pendingFor(w, r, svc, in.LoginChallenge) {
 		return
 	}
-	emailKey := "email:send:" + strings.ToLower(strings.TrimSpace(in.Email))
-	ipKey := "email:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSend, emailKey) {
-		tooMany(w, ratelimit.EmailSend)
-		return
-	}
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSendIP, ipKey) {
-		tooMany(w, ratelimit.EmailSendIP)
-		return
-	}
-	chID, err := s.Users.BeginLoginEmail(r.Context(), svc, in.LoginChallenge, in.Email, clientIP(r))
-	if s.userFail(w, err) {
-		return
-	}
-	s.Limit.Fail(r.Context(), ratelimit.EmailSend, emailKey)
-	s.Limit.Fail(r.Context(), ratelimit.EmailSendIP, ipKey)
-	writeJSON(w, 200, map[string]any{"challenge_id": chID, "expires_in": int(users.CodeTTL.Seconds())})
+	s.sendCode(w, r, "email:send:"+strings.ToLower(strings.TrimSpace(in.Email)), func(ip string) (string, error) {
+		return begin(r.Context(), svc, in.LoginChallenge, in.Email, ip)
+	})
+}
+
+// loginEmailBegin mails a sign-in code for a parked authorization.
+func (s *Server) loginEmailBegin(w http.ResponseWriter, r *http.Request) {
+	s.loginCodeBegin(w, r, s.Users.BeginLoginEmail)
 }
 
 // loginEmailFinish checks the code and completes the authorization, like the
@@ -766,19 +752,18 @@ func (s *Server) loginEmailFinish(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
-	user, authzID, err := s.Users.FinishLoginEmail(r.Context(), svc, r.URL.Query().Get("challenge"), in.Code, clientIP(r))
+	user, authzID, err := s.Users.FinishLoginEmail(r.Context(), svc, r.URL.Query().Get("challenge"), in.Code, clientip.From(r))
 	if errors.Is(err, users.ErrCodeRejected) || errors.Is(err, users.ErrCeremony) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 	}
 	if s.userFail(w, err) {
 		return
 	}
-	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientIP(r))
+	loc, err := s.OAuth.CompleteForUser(r.Context(), authzID, user, users.AllowedScopes(svc, user), clientip.From(r))
 	if s.completeFail(w, err) {
 		return
 	}
@@ -790,23 +775,9 @@ func (s *Server) userVerifyEmailBegin(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	userKey := "email:send:user:" + r.PathValue("id")
-	ipKey := "email:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSend, userKey) {
-		tooMany(w, ratelimit.EmailSend)
-		return
-	}
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSendIP, ipKey) {
-		tooMany(w, ratelimit.EmailSendIP)
-		return
-	}
-	chID, err := s.Users.BeginVerifyEmail(r.Context(), svc, r.PathValue("id"), clientIP(r))
-	if s.userFail(w, err) {
-		return
-	}
-	s.Limit.Fail(r.Context(), ratelimit.EmailSend, userKey)
-	s.Limit.Fail(r.Context(), ratelimit.EmailSendIP, ipKey)
-	writeJSON(w, 200, map[string]any{"challenge_id": chID, "expires_in": int(users.CodeTTL.Seconds())})
+	s.sendCode(w, r, "email:send:user:"+r.PathValue("id"), func(ip string) (string, error) {
+		return s.Users.BeginVerifyEmail(r.Context(), svc, r.PathValue("id"), ip)
+	})
 }
 
 func (s *Server) userVerifyEmailFinish(w http.ResponseWriter, r *http.Request) {
@@ -820,12 +791,11 @@ func (s *Server) userVerifyEmailFinish(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
-	u, err := s.Users.FinishVerifyEmail(r.Context(), svc, r.PathValue("id"), r.URL.Query().Get("challenge"), in.Code, clientIP(r))
+	u, err := s.Users.FinishVerifyEmail(r.Context(), svc, r.PathValue("id"), r.URL.Query().Get("challenge"), in.Code, clientip.From(r))
 	if errors.Is(err, users.ErrCodeRejected) || errors.Is(err, users.ErrCeremony) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 	}
@@ -841,37 +811,7 @@ func (s *Server) userVerifyEmailFinish(w http.ResponseWriter, r *http.Request) {
 // usable passkey on this device (first activation of a provisioned account,
 // or a new phone). Same send caps as the email-code login.
 func (s *Server) loginPasskeyActivateBegin(w http.ResponseWriter, r *http.Request) {
-	svc, ok := s.callerService(w, r)
-	if !ok {
-		return
-	}
-	var in struct {
-		LoginChallenge string `json:"login_challenge"`
-		Email          string `json:"email"`
-	}
-	if !readJSON(w, r, &in) {
-		return
-	}
-	if !s.pendingFor(w, r, svc, in.LoginChallenge) {
-		return
-	}
-	emailKey := "email:send:" + strings.ToLower(strings.TrimSpace(in.Email))
-	ipKey := "email:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSend, emailKey) {
-		tooMany(w, ratelimit.EmailSend)
-		return
-	}
-	if !s.Limit.Allow(r.Context(), ratelimit.EmailSendIP, ipKey) {
-		tooMany(w, ratelimit.EmailSendIP)
-		return
-	}
-	chID, err := s.Users.BeginActivatePasskey(r.Context(), svc, in.LoginChallenge, in.Email, clientIP(r))
-	if s.userFail(w, err) {
-		return
-	}
-	s.Limit.Fail(r.Context(), ratelimit.EmailSend, emailKey)
-	s.Limit.Fail(r.Context(), ratelimit.EmailSendIP, ipKey)
-	writeJSON(w, 200, map[string]any{"challenge_id": chID, "expires_in": int(users.CodeTTL.Seconds())})
+	s.loginCodeBegin(w, r, s.Users.BeginActivatePasskey)
 }
 
 // loginPasskeyActivateFinish checks the code and hands back WebAuthn creation
@@ -889,12 +829,11 @@ func (s *Server) loginPasskeyActivateFinish(w http.ResponseWriter, r *http.Reque
 	if !readJSON(w, r, &in) {
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
-	opts, regID, user, err := s.Users.FinishActivatePasskey(r.Context(), svc, r.URL.Query().Get("challenge"), in.Code, clientIP(r))
+	opts, regID, user, err := s.Users.FinishActivatePasskey(r.Context(), svc, r.URL.Query().Get("challenge"), in.Code, clientip.From(r))
 	if errors.Is(err, users.ErrCodeRejected) || errors.Is(err, users.ErrCeremony) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 	}

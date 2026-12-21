@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -62,7 +62,7 @@ func (u *Users) CreateOrg(ctx context.Context, svc store.Service, name, creatorI
 	if _, err := u.Get(ctx, svc.ID, creatorID); err != nil {
 		return store.Org{}, err
 	}
-	org := store.Org{ID: "org_" + randomBase32(16), ServiceID: svc.ID, Name: name, Status: "active", CreatedAt: u.Now()}
+	org := store.Org{ID: "org_" + secrets.Base32(16), ServiceID: svc.ID, Name: name, Status: "active", CreatedAt: u.Now()}
 	if err := u.Store.CreateOrg(ctx, org); err != nil {
 		return store.Org{}, err
 	}
@@ -323,12 +323,8 @@ func (u *Users) Invite(ctx context.Context, svc store.Service, orgID, email, rol
 	if inviter != "" {
 		who = inviter + " (" + svc.Name + ")"
 	}
-	where := svc.Name
-	if o, err := url.Parse(svc.LoginURL); err == nil && o.Host != "" {
-		where = o.Scheme + "://" + o.Host
-	}
 	text := fmt.Sprintf("%s has invited you to join %s on %s as %s.\n\nTo accept, sign in to %s with this email address (%s) within %d days. If you do not have an account yet, create one with this address.\n\nIf you were not expecting this, ignore this message; nothing happens until you sign in.",
-		who, org.Name, svc.Name, roleWord(role), where, email, int(InviteTTL.Hours()/24))
+		who, org.Name, svc.Name, roleWord(role), appAddress(svc), email, int(InviteTTL.Hours()/24))
 	if err := u.Mail.Send(ctx, email, fmt.Sprintf("You're invited to %s on %s", org.Name, svc.Name), text); err != nil {
 		u.Log.Error("invite email failed", "service", svc.Slug, "org", orgID, "err", err)
 		return store.OrgInvite{}, err

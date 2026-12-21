@@ -406,22 +406,7 @@ func (m *Memory) ListAudit(_ context.Context, month string, limit int, cursor st
 		}
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].At.After(all[j].At) })
-	// cursor is an index encoded as a string for the in-memory store.
-	start := 0
-	if cursor != "" {
-		if _, err := fmt.Sscanf(cursor, "%d", &start); err != nil {
-			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
-		}
-	}
-	if start >= len(all) {
-		return []AuditEvent{}, "", nil
-	}
-	end := min(start+limit, len(all))
-	next := ""
-	if end < len(all) {
-		next = fmt.Sprint(end)
-	}
-	return all[start:end], next, nil
+	return memPage(all, limit, cursor)
 }
 
 func (m *Memory) GetOwnerNotBefore(_ context.Context) (time.Time, error) {
@@ -531,21 +516,7 @@ func (m *Memory) ListUsers(_ context.Context, serviceID string, limit int, curso
 		}
 		return all[i].CreatedAt.Before(all[j].CreatedAt)
 	})
-	start := 0
-	if cursor != "" {
-		if _, err := fmt.Sscanf(cursor, "%d", &start); err != nil {
-			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
-		}
-	}
-	if start >= len(all) {
-		return []User{}, "", nil
-	}
-	end := min(start+limit, len(all))
-	next := ""
-	if end < len(all) {
-		next = fmt.Sprint(end)
-	}
-	return all[start:end], next, nil
+	return memPage(all, limit, cursor)
 }
 
 func (m *Memory) UpdateUser(_ context.Context, u User) error {
@@ -708,21 +679,7 @@ func (m *Memory) ListOrgs(_ context.Context, serviceID string, limit int, cursor
 		}
 		return all[i].CreatedAt.Before(all[j].CreatedAt)
 	})
-	start := 0
-	if cursor != "" {
-		if _, err := fmt.Sscanf(cursor, "%d", &start); err != nil {
-			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
-		}
-	}
-	if start >= len(all) {
-		return []Org{}, "", nil
-	}
-	end := min(start+limit, len(all))
-	next := ""
-	if end < len(all) {
-		next = fmt.Sprint(end)
-	}
-	return all[start:end], next, nil
+	return memPage(all, limit, cursor)
 }
 
 func (m *Memory) UpdateOrg(_ context.Context, o Org) error {
@@ -887,4 +844,24 @@ func (m *Memory) DeleteOrgInvite(_ context.Context, serviceID, orgID, email stri
 	}
 	delete(m.invites, k)
 	return nil
+}
+
+// memPage cuts one page out of a sorted list. The in-memory cursor is the
+// index of the next row, as a string.
+func memPage[T any](all []T, limit int, cursor string) ([]T, string, error) {
+	start := 0
+	if cursor != "" {
+		if _, err := fmt.Sscanf(cursor, "%d", &start); err != nil {
+			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
+		}
+	}
+	if start >= len(all) {
+		return []T{}, "", nil
+	}
+	end := min(start+limit, len(all))
+	next := ""
+	if end < len(all) {
+		next = fmt.Sprint(end)
+	}
+	return all[start:end], next, nil
 }

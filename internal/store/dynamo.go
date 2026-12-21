@@ -101,88 +101,32 @@ type credItem struct {
 }
 
 func (d *Dynamo) CreateService(ctx context.Context, s Service) error {
-	item, err := attributevalue.MarshalMap(serviceItem{
+	return d.createLocked(ctx, map[string]string{"PK": pkSlug + s.Slug, "SK": skMeta, "service_id": s.ID}, serviceItem{
 		PK: pkService + s.ID, SK: skMeta, GSI1PK: gsiAll, GSI1SK: s.Slug,
 		Type: "service", ID: s.ID, Slug: s.Slug, Name: s.Name, Status: s.Status,
 		CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339Nano),
 	})
-	if err != nil {
-		return err
-	}
-	lock, err := attributevalue.MarshalMap(map[string]string{"PK": pkSlug + s.Slug, "SK": skMeta, "service_id": s.ID})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{
-			{Put: &types.Put{TableName: &d.table, Item: lock, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
-			{Put: &types.Put{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
-		},
-	})
-	var canceled *types.TransactionCanceledException
-	if errors.As(err, &canceled) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) GetService(ctx context.Context, id string) (Service, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkService+id, skMeta)})
+	it, err := getItem[serviceItem](ctx, d, pkService+id, skMeta)
 	if err != nil {
-		return Service{}, err
-	}
-	if out.Item == nil {
-		return Service{}, ErrNotFound
-	}
-	var it serviceItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return Service{}, err
 	}
 	return it.toService()
 }
 
 func (d *Dynamo) ListServices(ctx context.Context) ([]Service, error) {
-	out, err := d.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:                 &d.table,
-		IndexName:                 aws.String(gsi1),
-		KeyConditionExpression:    aws.String("GSI1PK = :p"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: gsiAll}},
-	})
-	if err != nil {
-		return nil, err
-	}
-	var items []serviceItem
-	if err := attributevalue.UnmarshalListOfMaps(out.Items, &items); err != nil {
-		return nil, err
-	}
-	svcs := make([]Service, 0, len(items))
-	for _, it := range items {
-		s, err := it.toService()
-		if err != nil {
-			return nil, err
-		}
-		svcs = append(svcs, s)
-	}
-	return svcs, nil
+	out, _, _, err := queryPage(ctx, d, d.byGSI1(gsiAll), serviceItem.toService)
+	return out, err
 }
 
 func (d *Dynamo) PutCredential(ctx context.Context, c Credential) error {
-	item, err := attributevalue.MarshalMap(credItem{
+	return d.create(ctx, credItem{
 		PK: pkService + c.ServiceID, SK: skCred + c.ID, GSI1PK: skCred + c.ID, GSI1SK: pkService + c.ServiceID,
 		Type: "credential", ID: c.ID, ServiceID: c.ServiceID, Hash: c.Hash, Last4: c.Last4,
 		CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339Nano),
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)"),
-	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) GetCredential(ctx context.Context, credID string) (Credential, error) {
@@ -207,30 +151,8 @@ func (d *Dynamo) GetCredential(ctx context.Context, credID string) (Credential, 
 }
 
 func (d *Dynamo) ListCredentials(ctx context.Context, serviceID string) ([]Credential, error) {
-	out, err := d.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :p AND begins_with(SK, :s)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":p": &types.AttributeValueMemberS{Value: pkService + serviceID},
-			":s": &types.AttributeValueMemberS{Value: skCred},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	var items []credItem
-	if err := attributevalue.UnmarshalListOfMaps(out.Items, &items); err != nil {
-		return nil, err
-	}
-	creds := make([]Credential, 0, len(items))
-	for _, it := range items {
-		c, err := it.toCredential()
-		if err != nil {
-			return nil, err
-		}
-		creds = append(creds, c)
-	}
-	return creds, nil
+	out, _, _, err := queryPage(ctx, d, d.byPrefix(pkService+serviceID, skCred), credItem.toCredential)
+	return out, err
 }
 
 func (d *Dynamo) RevokeCredential(ctx context.Context, serviceID, credID string, at time.Time) error {
@@ -243,11 +165,7 @@ func (d *Dynamo) RevokeCredential(ctx context.Context, serviceID, credID string,
 			":t": &types.AttributeValueMemberS{Value: at.UTC().Format(time.RFC3339Nano)},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) AppendAudit(ctx context.Context, e AuditEvent) error {
@@ -256,11 +174,38 @@ func (d *Dynamo) AppendAudit(ctx context.Context, e AuditEvent) error {
 		return err
 	}
 	ts := e.At.UTC().Format(time.RFC3339Nano)
-	item, err := attributevalue.MarshalMap(map[string]string{
+	return d.put(ctx, map[string]string{
 		"PK": pkAudit + e.At.UTC().Format("2006-01"), "SK": ts + "#" + hex.EncodeToString(r[:]),
 		"type": "audit", "at": ts, "kind": e.Kind, "actor": e.Actor, "service_id": e.ServiceID,
 		"detail": e.Detail, "ip": e.IP,
 	})
+}
+
+func dynKey(pk, sk string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{
+		"PK": &types.AttributeValueMemberS{Value: pk},
+		"SK": &types.AttributeValueMemberS{Value: sk},
+	}
+}
+
+// ── shared plumbing ────────────────────────────────────────────────────────
+//
+// Every row type goes through these, so "what does a missing row mean" and
+// "what does a failed condition mean" are answered once.
+
+// condErr turns a failed ConditionExpression into the store's sentinel:
+// ErrConflict where the row had to be absent, ErrNotFound where it had to exist.
+func condErr(err, sentinel error) error {
+	var cond *types.ConditionalCheckFailedException
+	if errors.As(err, &cond) {
+		return sentinel
+	}
+	return err
+}
+
+// put writes a row, replacing any row with the same key.
+func (d *Dynamo) put(ctx context.Context, row any) error {
+	item, err := attributevalue.MarshalMap(row)
 	if err != nil {
 		return err
 	}
@@ -268,10 +213,168 @@ func (d *Dynamo) AppendAudit(ctx context.Context, e AuditEvent) error {
 	return err
 }
 
-func dynKey(pk, sk string) map[string]types.AttributeValue {
-	return map[string]types.AttributeValue{
-		"PK": &types.AttributeValueMemberS{Value: pk},
-		"SK": &types.AttributeValueMemberS{Value: sk},
+// create writes a row that must not exist yet; ErrConflict when it does.
+func (d *Dynamo) create(ctx context.Context, row any) error {
+	item, err := attributevalue.MarshalMap(row)
+	if err != nil {
+		return err
+	}
+	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{
+		TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)"),
+	})
+	return condErr(err, ErrConflict)
+}
+
+// createLocked writes a row together with the lock row that keeps one of its
+// attributes unique (slug, identity). Both must be new; ErrConflict otherwise.
+func (d *Dynamo) createLocked(ctx context.Context, lock map[string]string, row any) error {
+	lockItem, err := attributevalue.MarshalMap(lock)
+	if err != nil {
+		return err
+	}
+	item, err := attributevalue.MarshalMap(row)
+	if err != nil {
+		return err
+	}
+	_, err = d.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
+		TransactItems: []types.TransactWriteItem{
+			{Put: &types.Put{TableName: &d.table, Item: lockItem, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
+			{Put: &types.Put{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
+		},
+	})
+	var canceled *types.TransactionCanceledException
+	if errors.As(err, &canceled) {
+		return ErrConflict
+	}
+	return err
+}
+
+// del removes a row; a row that is not there is not an error.
+func (d *Dynamo) del(ctx context.Context, pk, sk string) error {
+	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pk, sk)})
+	return err
+}
+
+// delExisting removes a row that must exist; ErrNotFound when it does not.
+func (d *Dynamo) delExisting(ctx context.Context, pk, sk string) error {
+	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{
+		TableName: &d.table, Key: dynKey(pk, sk), ConditionExpression: aws.String("attribute_exists(PK)"),
+	})
+	return condErr(err, ErrNotFound)
+}
+
+// getItem reads one row into I; ErrNotFound when there is none.
+func getItem[I any](ctx context.Context, d *Dynamo, pk, sk string) (I, error) {
+	var it I
+	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pk, sk)})
+	if err != nil {
+		return it, err
+	}
+	if out.Item == nil {
+		return it, ErrNotFound
+	}
+	err = attributevalue.UnmarshalMap(out.Item, &it)
+	return it, err
+}
+
+// byGSI1 queries every row under one GSI1 partition.
+func (d *Dynamo) byGSI1(pk string) *dynamodb.QueryInput {
+	return &dynamodb.QueryInput{
+		TableName:                 &d.table,
+		IndexName:                 aws.String(gsi1),
+		KeyConditionExpression:    aws.String("GSI1PK = :p"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: pk}},
+	}
+}
+
+// byPrefix queries the rows of one partition whose sort key starts with prefix.
+func (d *Dynamo) byPrefix(pk, prefix string) *dynamodb.QueryInput {
+	return &dynamodb.QueryInput{
+		TableName:              &d.table,
+		KeyConditionExpression: aws.String("PK = :p AND begins_with(SK, :s)"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{
+			":p": &types.AttributeValueMemberS{Value: pk},
+			":s": &types.AttributeValueMemberS{Value: prefix},
+		},
+	}
+}
+
+// queryPage runs a query once and converts the rows it returned. It does not
+// follow LastEvaluatedKey: callers that need every row use queryAll.
+func queryPage[I, O any](ctx context.Context, d *Dynamo, in *dynamodb.QueryInput, conv func(I) (O, error)) ([]O, []I, map[string]types.AttributeValue, error) {
+	page, err := d.db.Query(ctx, in)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var items []I
+	if err := attributevalue.UnmarshalListOfMaps(page.Items, &items); err != nil {
+		return nil, nil, nil, err
+	}
+	out := make([]O, 0, len(items))
+	for _, it := range items {
+		o, err := conv(it)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		out = append(out, o)
+	}
+	return out, items, page.LastEvaluatedKey, nil
+}
+
+// listGSI1 is one page of the META rows under a GSI1 partition, in index
+// order, at most limit of them. The cursor is "<GSI1SK>|<PK>" of the last row
+// returned (the index key plus the table key); next is empty on the last page.
+func listGSI1[I, O any](ctx context.Context, d *Dynamo, gsiPK string, limit int, cursor string, key func(I) (gsk, pk string), conv func(I) (O, error)) ([]O, string, error) {
+	in := d.byGSI1(gsiPK)
+	in.Limit = aws.Int32(int32(limit + 1)) //nolint:gosec // limit is clamped by the caller
+	if cursor != "" {
+		gsk, pk, ok := strings.Cut(cursor, "|")
+		if !ok {
+			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
+		}
+		in.ExclusiveStartKey = map[string]types.AttributeValue{
+			"GSI1PK": &types.AttributeValueMemberS{Value: gsiPK}, "GSI1SK": &types.AttributeValueMemberS{Value: gsk},
+			"PK": &types.AttributeValueMemberS{Value: pk}, "SK": &types.AttributeValueMemberS{Value: skMeta},
+		}
+	}
+	page, err := d.db.Query(ctx, in)
+	if err != nil {
+		return nil, "", err
+	}
+	var items []I
+	if err := attributevalue.UnmarshalListOfMaps(page.Items, &items); err != nil {
+		return nil, "", err
+	}
+	next := ""
+	if len(items) > limit {
+		items = items[:limit]
+		gsk, pk := key(items[limit-1])
+		next = gsk + "|" + pk
+	}
+	out := make([]O, 0, len(items))
+	for _, it := range items {
+		o, err := conv(it)
+		if err != nil {
+			return nil, "", err
+		}
+		out = append(out, o)
+	}
+	return out, next, nil
+}
+
+// queryAll drains every page of a query.
+func queryAll[I, O any](ctx context.Context, d *Dynamo, in *dynamodb.QueryInput, conv func(I) (O, error)) ([]O, error) {
+	all := []O{}
+	for {
+		out, _, last, err := queryPage(ctx, d, in, conv)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, out...)
+		if last == nil {
+			return all, nil
+		}
+		in.ExclusiveStartKey = last
 	}
 }
 
@@ -324,21 +427,10 @@ type expiringItem struct {
 }
 
 func (d *Dynamo) PutPasskey(ctx context.Context, p Passkey) error {
-	item, err := attributevalue.MarshalMap(passkeyItem{
+	return d.create(ctx, passkeyItem{
 		PK: pkOwner, SK: skPasskey + p.ID, Type: "passkey", ID: p.ID, Name: p.Name,
 		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339Nano), Data: p.Data,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{
-		TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)"),
-	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) UpdatePasskey(ctx context.Context, p Passkey) error {
@@ -356,22 +448,11 @@ func (d *Dynamo) UpdatePasskey(ctx context.Context, p Passkey) error {
 			":n": &types.AttributeValueMemberS{Value: p.Name},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) ListPasskeys(ctx context.Context) ([]Passkey, error) {
-	out, err := d.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :p AND begins_with(SK, :s)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":p": &types.AttributeValueMemberS{Value: pkOwner},
-			":s": &types.AttributeValueMemberS{Value: skPasskey},
-		},
-	})
+	out, err := d.db.Query(ctx, d.byPrefix(pkOwner, skPasskey))
 	if err != nil {
 		return nil, err
 	}
@@ -391,15 +472,10 @@ func (d *Dynamo) ListPasskeys(ctx context.Context) ([]Passkey, error) {
 }
 
 func (d *Dynamo) PutChallenge(ctx context.Context, id string, data []byte, expires time.Time) error {
-	item, err := attributevalue.MarshalMap(expiringItem{
+	return d.put(ctx, expiringItem{
 		PK: pkChallenge + id, SK: skMeta, Type: "challenge", Data: data,
 		ExpiresAt: expires.UTC().Format(time.RFC3339Nano), TTL: expires.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) ConsumeChallenge(ctx context.Context, id string, now time.Time) ([]byte, error) {
@@ -424,29 +500,17 @@ func (d *Dynamo) ConsumeChallenge(ctx context.Context, id string, now time.Time)
 }
 
 func (d *Dynamo) PutSession(ctx context.Context, s Session) error {
-	item, err := attributevalue.MarshalMap(expiringItem{
+	return d.put(ctx, expiringItem{
 		PK: pkSession + s.Hash, SK: skMeta, Type: "session", IP: s.IP, Method: s.Method,
 		VerifiedAt: fmtTime(s.VerifiedAt),
 		CreatedAt:  s.CreatedAt.UTC().Format(time.RFC3339Nano),
 		ExpiresAt:  s.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: s.ExpiresAt.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) GetSession(ctx context.Context, hash string, now time.Time) (Session, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkSession+hash, skMeta)})
+	it, err := getItem[expiringItem](ctx, d, pkSession+hash, skMeta)
 	if err != nil {
-		return Session{}, err
-	}
-	if out.Item == nil {
-		return Session{}, ErrNotFound
-	}
-	var it expiringItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return Session{}, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
@@ -459,8 +523,7 @@ func (d *Dynamo) GetSession(ctx context.Context, hash string, now time.Time) (Se
 }
 
 func (d *Dynamo) DeleteSession(ctx context.Context, hash string) error {
-	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkSession+hash, skMeta)})
-	return err
+	return d.del(ctx, pkSession+hash, skMeta)
 }
 
 type rateItem struct {
@@ -592,31 +655,15 @@ type clientItem struct {
 }
 
 func (d *Dynamo) CreateOAuthClient(ctx context.Context, c OAuthClient) error {
-	item, err := attributevalue.MarshalMap(clientItem{
+	return d.create(ctx, clientItem{
 		PK: pkClient + c.ID, SK: skMeta, Type: "oauth_client", ID: c.ID, Name: c.Name, SecretHash: c.SecretHash,
 		AuthMethod: c.AuthMethod, RedirectURIs: c.RedirectURIs, CreatedAt: c.CreatedAt.UTC().Format(time.RFC3339Nano),
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) GetOAuthClient(ctx context.Context, id string) (OAuthClient, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkClient+id, skMeta)})
+	it, err := getItem[clientItem](ctx, d, pkClient+id, skMeta)
 	if err != nil {
-		return OAuthClient{}, err
-	}
-	if out.Item == nil {
-		return OAuthClient{}, ErrNotFound
-	}
-	var it clientItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return OAuthClient{}, err
 	}
 	t, err := time.Parse(time.RFC3339Nano, it.CreatedAt)
@@ -643,28 +690,16 @@ type authzItem struct {
 }
 
 func (d *Dynamo) PutAuthzRequest(ctx context.Context, a AuthzRequest) error {
-	item, err := attributevalue.MarshalMap(authzItem{
+	return d.put(ctx, authzItem{
 		PK: pkAuthz + a.ID, SK: skMeta, Type: "authz", ID: a.ID, ClientID: a.ClientID, RedirectURI: a.RedirectURI, State: a.State,
 		Scope: a.Scope, Challenge: a.Challenge, Resource: a.Resource, ServiceID: a.ServiceID, Org: a.Org,
 		ExpiresAt: a.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: a.ExpiresAt.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) GetAuthzRequest(ctx context.Context, id string, now time.Time) (AuthzRequest, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkAuthz+id, skMeta)})
+	it, err := getItem[authzItem](ctx, d, pkAuthz+id, skMeta)
 	if err != nil {
-		return AuthzRequest{}, err
-	}
-	if out.Item == nil {
-		return AuthzRequest{}, ErrNotFound
-	}
-	var it authzItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return AuthzRequest{}, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
@@ -676,8 +711,7 @@ func (d *Dynamo) GetAuthzRequest(ctx context.Context, id string, now time.Time) 
 }
 
 func (d *Dynamo) DeleteAuthzRequest(ctx context.Context, id string) error {
-	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkAuthz+id, skMeta)})
-	return err
+	return d.del(ctx, pkAuthz+id, skMeta)
 }
 
 type codeItem struct {
@@ -696,16 +730,11 @@ type codeItem struct {
 }
 
 func (d *Dynamo) CreateCode(ctx context.Context, hash string, c Code) error {
-	item, err := attributevalue.MarshalMap(codeItem{
+	return d.put(ctx, codeItem{
 		PK: pkCode + hash, SK: skMeta, Type: "code", ClientID: c.ClientID, RedirectURI: c.RedirectURI, Challenge: c.Challenge,
 		Scope: c.Scope, Subject: c.Subject, ServiceID: c.ServiceID, Org: c.Org, OrgRole: c.OrgRole,
 		ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: c.ExpiresAt.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) ConsumeCode(ctx context.Context, hash string, now time.Time) (Code, error) {
@@ -755,17 +784,12 @@ func (it refreshItem) toToken() (RefreshToken, error) {
 }
 
 func (d *Dynamo) CreateRefresh(ctx context.Context, t RefreshToken) error {
-	item, err := attributevalue.MarshalMap(refreshItem{
+	return d.put(ctx, refreshItem{
 		PK: pkRefresh + t.Hash, SK: skMeta, GSI1PK: gsiFamily + t.Family, GSI1SK: pkRefresh + t.Hash, Type: "refresh",
 		Family: t.Family, ClientID: t.ClientID, ServiceID: t.ServiceID, Subject: t.Subject, Scope: t.Scope, Org: t.Org, OrgRole: t.OrgRole,
 		IssuedAt:  t.IssuedAt.UTC().Format(time.RFC3339Nano),
 		ExpiresAt: t.ExpiresAt.UTC().Format(time.RFC3339Nano), Used: false, TTL: t.ExpiresAt.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) ConsumeRefresh(ctx context.Context, hash string, now time.Time) (RefreshToken, bool, error) {
@@ -830,7 +854,7 @@ func (d *Dynamo) RevokeRefreshFamily(ctx context.Context, family string) error {
 		if pk == nil {
 			continue
 		}
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pk.Value, skMeta)}); err != nil {
+		if err := d.del(ctx, pk.Value, skMeta); err != nil {
 			return err
 		}
 	}
@@ -852,7 +876,7 @@ func (d *Dynamo) ReplaceRecoveryCodes(ctx context.Context, hashes []string, crea
 		return err
 	}
 	for _, c := range old {
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkOwner, skRecovery+c.Hash)}); err != nil {
+		if err := d.del(ctx, pkOwner, skRecovery+c.Hash); err != nil {
 			return err
 		}
 	}
@@ -869,14 +893,7 @@ func (d *Dynamo) ReplaceRecoveryCodes(ctx context.Context, hashes []string, crea
 }
 
 func (d *Dynamo) ListRecoveryCodes(ctx context.Context) ([]RecoveryCode, error) {
-	out, err := d.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :p AND begins_with(SK, :s)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":p": &types.AttributeValueMemberS{Value: pkOwner},
-			":s": &types.AttributeValueMemberS{Value: skRecovery},
-		},
-	})
+	out, err := d.db.Query(ctx, d.byPrefix(pkOwner, skRecovery))
 	if err != nil {
 		return nil, err
 	}
@@ -911,11 +928,7 @@ func (d *Dynamo) ConsumeRecoveryCode(ctx context.Context, hash string, now time.
 		ConditionExpression:       aws.String("attribute_exists(PK) AND attribute_not_exists(used_at)"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{":t": &types.AttributeValueMemberS{Value: now.UTC().Format(time.RFC3339Nano)}},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 // ── audit reader ───────────────────────────────────────────────────────────
@@ -1002,11 +1015,7 @@ func (d *Dynamo) TouchSessionVerified(ctx context.Context, hash string, at time.
 		ConditionExpression:       aws.String("attribute_exists(PK)"),
 		ExpressionAttributeValues: map[string]types.AttributeValue{":t": &types.AttributeValueMemberS{Value: at.UTC().Format(time.RFC3339Nano)}},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 // fmtTime renders a time for storage; zero becomes "" (omitted).
@@ -1040,11 +1049,7 @@ func (d *Dynamo) UpdateServicePermissions(ctx context.Context, serviceID string,
 			":r": &types.AttributeValueMemberM{Value: rolesAV},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) UpdateServiceLogin(ctx context.Context, serviceID, loginURL, rpID string, origins, defaultRoles []string, openSignup bool) error {
@@ -1068,11 +1073,7 @@ func (d *Dynamo) UpdateServiceLogin(ctx context.Context, serviceID, loginURL, rp
 			":s": &types.AttributeValueMemberBOOL{Value: openSignup},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 // ── end users ──────────────────────────────────────────────────────────────
@@ -1108,42 +1109,18 @@ func (it userItem) toUser() (User, error) {
 }
 
 func (d *Dynamo) CreateUser(ctx context.Context, u User) error {
-	item, err := attributevalue.MarshalMap(userItem{
+	lock := map[string]string{"PK": pkIdent + u.ServiceID + "#" + u.Identity, "SK": skMeta, "type": "identity", "user_id": u.ID}
+	return d.createLocked(ctx, lock, userItem{
 		PK: pkUser + u.ServiceID + "#" + u.ID, SK: skMeta, GSI1PK: gsiUsers + u.ServiceID, GSI1SK: u.CreatedAt.UTC().Format(time.RFC3339Nano) + "#" + u.ID,
 		Type: "user", ID: u.ID, ServiceID: u.ServiceID, Method: u.Method, Identity: u.Identity, Email: u.Email, Username: u.Username, PasswordHash: u.PasswordHash, Name: u.Name,
 		Roles: u.Roles, Status: u.Status, CreatedAt: u.CreatedAt.UTC().Format(time.RFC3339Nano), NotBefore: fmtTime(u.NotBefore),
 		EmailVerified: u.EmailVerified, LastLoginAt: fmtTime(u.LastLoginAt),
 	})
-	if err != nil {
-		return err
-	}
-	lock, err := attributevalue.MarshalMap(map[string]string{"PK": pkIdent + u.ServiceID + "#" + u.Identity, "SK": skMeta, "type": "identity", "user_id": u.ID})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: []types.TransactWriteItem{
-			{Put: &types.Put{TableName: &d.table, Item: lock, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
-			{Put: &types.Put{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")}},
-		},
-	})
-	var canceled *types.TransactionCanceledException
-	if errors.As(err, &canceled) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) GetUser(ctx context.Context, serviceID, id string) (User, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkUser+serviceID+"#"+id, skMeta)})
+	it, err := getItem[userItem](ctx, d, pkUser+serviceID+"#"+id, skMeta)
 	if err != nil {
-		return User{}, err
-	}
-	if out.Item == nil {
-		return User{}, ErrNotFound
-	}
-	var it userItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return User{}, err
 	}
 	return it.toUser()
@@ -1167,46 +1144,8 @@ func (d *Dynamo) GetUserByIdentity(ctx context.Context, serviceID, identity stri
 }
 
 func (d *Dynamo) ListUsers(ctx context.Context, serviceID string, limit int, cursor string) ([]User, string, error) {
-	in := &dynamodb.QueryInput{
-		TableName:                 &d.table,
-		IndexName:                 aws.String(gsi1),
-		KeyConditionExpression:    aws.String("GSI1PK = :p"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: gsiUsers + serviceID}},
-		Limit:                     aws.Int32(int32(limit + 1)), //nolint:gosec // limit is clamped by the caller
-	}
-	if cursor != "" {
-		// cursor = "<GSI1SK>|<PK>" (the index key plus the table key).
-		gsk, pk, ok := strings.Cut(cursor, "|")
-		if !ok {
-			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
-		}
-		in.ExclusiveStartKey = map[string]types.AttributeValue{
-			"GSI1PK": &types.AttributeValueMemberS{Value: gsiUsers + serviceID}, "GSI1SK": &types.AttributeValueMemberS{Value: gsk},
-			"PK": &types.AttributeValueMemberS{Value: pk}, "SK": &types.AttributeValueMemberS{Value: skMeta},
-		}
-	}
-	out, err := d.db.Query(ctx, in)
-	if err != nil {
-		return nil, "", err
-	}
-	var items []userItem
-	if err := attributevalue.UnmarshalListOfMaps(out.Items, &items); err != nil {
-		return nil, "", err
-	}
-	next := ""
-	if len(items) > limit {
-		items = items[:limit]
-		next = items[limit-1].GSI1SK + "|" + items[limit-1].PK
-	}
-	users := make([]User, 0, len(items))
-	for _, it := range items {
-		u, err := it.toUser()
-		if err != nil {
-			return nil, "", err
-		}
-		users = append(users, u)
-	}
-	return users, next, nil
+	return listGSI1(ctx, d, gsiUsers+serviceID, limit, cursor,
+		func(it userItem) (string, string) { return it.GSI1SK, it.PK }, userItem.toUser)
 }
 
 func (d *Dynamo) UpdateUser(ctx context.Context, u User) error {
@@ -1233,11 +1172,7 @@ func (d *Dynamo) UpdateUser(ctx context.Context, u User) error {
 			":ll": &types.AttributeValueMemberS{Value: fmtTime(u.LastLoginAt)},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) RebindUserIdentity(ctx context.Context, serviceID, userID, oldIdentity, newIdentity string) error {
@@ -1321,20 +1256,11 @@ func (it userPasskeyItem) toPasskey() (UserPasskey, error) {
 }
 
 func (d *Dynamo) PutUserPasskey(ctx context.Context, p UserPasskey) error {
-	item, err := attributevalue.MarshalMap(userPasskeyItem{
+	return d.create(ctx, userPasskeyItem{
 		PK: pkUser + p.ServiceID + "#" + p.UserID, SK: skPasskey + p.ID, GSI1PK: gsiUPK + p.ServiceID + "#" + p.ID, GSI1SK: p.UserID,
 		Type: "user_passkey", ID: p.ID, ServiceID: p.ServiceID, UserID: p.UserID, Name: p.Name,
 		CreatedAt: p.CreatedAt.UTC().Format(time.RFC3339Nano), Data: p.Data,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) UpdateUserPasskey(ctx context.Context, p UserPasskey) error {
@@ -1349,50 +1275,16 @@ func (d *Dynamo) UpdateUserPasskey(ctx context.Context, p UserPasskey) error {
 		ExpressionAttributeNames:  map[string]string{"#d": "data"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":d": &types.AttributeValueMemberB{Value: p.Data}},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) ListUserPasskeys(ctx context.Context, serviceID, userID string) ([]UserPasskey, error) {
-	out, err := d.db.Query(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :p AND begins_with(SK, :s)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":p": &types.AttributeValueMemberS{Value: pkUser + serviceID + "#" + userID},
-			":s": &types.AttributeValueMemberS{Value: skPasskey},
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-	var items []userPasskeyItem
-	if err := attributevalue.UnmarshalListOfMaps(out.Items, &items); err != nil {
-		return nil, err
-	}
-	keys := make([]UserPasskey, 0, len(items))
-	for _, it := range items {
-		k, err := it.toPasskey()
-		if err != nil {
-			return nil, err
-		}
-		keys = append(keys, k)
-	}
-	return keys, nil
+	out, _, _, err := queryPage(ctx, d, d.byPrefix(pkUser+serviceID+"#"+userID, skPasskey), userPasskeyItem.toPasskey)
+	return out, err
 }
 
 func (d *Dynamo) DeleteUserPasskey(ctx context.Context, serviceID, userID, credID string) error {
-	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName: &d.table, Key: dynKey(pkUser+serviceID+"#"+userID, skPasskey+credID),
-		ConditionExpression: aws.String("attribute_exists(PK)"),
-	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return d.delExisting(ctx, pkUser+serviceID+"#"+userID, skPasskey+credID)
 }
 
 func (d *Dynamo) GetUserPasskeyByCred(ctx context.Context, serviceID, credID string) (UserPasskey, error) {
@@ -1426,7 +1318,7 @@ func (d *Dynamo) DeleteUser(ctx context.Context, serviceID, id string) error {
 		return err
 	}
 	for _, k := range keys {
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkUser+serviceID+"#"+id, skPasskey+k.ID)}); err != nil {
+		if err := d.del(ctx, pkUser+serviceID+"#"+id, skPasskey+k.ID); err != nil {
 			return err
 		}
 	}
@@ -1443,7 +1335,7 @@ func (d *Dynamo) DeleteUser(ctx context.Context, serviceID, id string) error {
 	if err == nil {
 		for _, it := range q.Items {
 			if sk, ok := it["SK"].(*types.AttributeValueMemberS); ok {
-				_, _ = d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkUser+serviceID+"#"+id, sk.Value)})
+				_ = d.del(ctx, pkUser+serviceID+"#"+id, sk.Value)
 			}
 		}
 	}
@@ -1453,7 +1345,7 @@ func (d *Dynamo) DeleteUser(ctx context.Context, serviceID, id string) error {
 		return err
 	}
 	for _, mb := range mems {
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+mb.OrgID, skMember+id)}); err != nil {
+		if err := d.del(ctx, pkOrg+serviceID+"#"+mb.OrgID, skMember+id); err != nil {
 			return err
 		}
 	}
@@ -1507,76 +1399,23 @@ func (it memberItem) toMember() (OrgMember, error) {
 }
 
 func (d *Dynamo) CreateOrg(ctx context.Context, o Org) error {
-	item, err := attributevalue.MarshalMap(orgItem{
+	return d.create(ctx, orgItem{
 		PK: pkOrg + o.ServiceID + "#" + o.ID, SK: skMeta, GSI1PK: gsiOrgs + o.ServiceID, GSI1SK: o.CreatedAt.UTC().Format(time.RFC3339Nano) + "#" + o.ID,
 		Type: "org", ID: o.ID, ServiceID: o.ServiceID, Name: o.Name, Status: o.Status, CreatedAt: o.CreatedAt.UTC().Format(time.RFC3339Nano),
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item, ConditionExpression: aws.String("attribute_not_exists(PK)")})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrConflict
-	}
-	return err
 }
 
 func (d *Dynamo) GetOrg(ctx context.Context, serviceID, id string) (Org, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+id, skMeta)})
+	it, err := getItem[orgItem](ctx, d, pkOrg+serviceID+"#"+id, skMeta)
 	if err != nil {
-		return Org{}, err
-	}
-	if out.Item == nil {
-		return Org{}, ErrNotFound
-	}
-	var it orgItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return Org{}, err
 	}
 	return it.toOrg()
 }
 
 func (d *Dynamo) ListOrgs(ctx context.Context, serviceID string, limit int, cursor string) ([]Org, string, error) {
-	in := &dynamodb.QueryInput{
-		TableName:                 &d.table,
-		IndexName:                 aws.String(gsi1),
-		KeyConditionExpression:    aws.String("GSI1PK = :p"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: gsiOrgs + serviceID}},
-		Limit:                     aws.Int32(int32(limit + 1)), //nolint:gosec // limit is clamped by the caller
-	}
-	if cursor != "" {
-		gsk, pk, ok := strings.Cut(cursor, "|")
-		if !ok {
-			return nil, "", fmt.Errorf("store: bad cursor %q", cursor)
-		}
-		in.ExclusiveStartKey = map[string]types.AttributeValue{
-			"GSI1PK": &types.AttributeValueMemberS{Value: gsiOrgs + serviceID}, "GSI1SK": &types.AttributeValueMemberS{Value: gsk},
-			"PK": &types.AttributeValueMemberS{Value: pk}, "SK": &types.AttributeValueMemberS{Value: skMeta},
-		}
-	}
-	out, err := d.db.Query(ctx, in)
-	if err != nil {
-		return nil, "", err
-	}
-	var items []orgItem
-	if err := attributevalue.UnmarshalListOfMaps(out.Items, &items); err != nil {
-		return nil, "", err
-	}
-	next := ""
-	if len(items) > limit {
-		items = items[:limit]
-		next = items[limit-1].GSI1SK + "|" + items[limit-1].PK
-	}
-	orgs := make([]Org, 0, len(items))
-	for _, it := range items {
-		o, err := it.toOrg()
-		if err != nil {
-			return nil, "", err
-		}
-		orgs = append(orgs, o)
-	}
-	return orgs, next, nil
+	return listGSI1(ctx, d, gsiOrgs+serviceID, limit, cursor,
+		func(it orgItem) (string, string) { return it.GSI1SK, it.PK }, orgItem.toOrg)
 }
 
 func (d *Dynamo) UpdateOrg(ctx context.Context, o Org) error {
@@ -1591,11 +1430,7 @@ func (d *Dynamo) UpdateOrg(ctx context.Context, o Org) error {
 			":s": &types.AttributeValueMemberS{Value: o.Status},
 		},
 	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return condErr(err, ErrNotFound)
 }
 
 func (d *Dynamo) DeleteOrg(ctx context.Context, serviceID, id string) error {
@@ -1607,7 +1442,7 @@ func (d *Dynamo) DeleteOrg(ctx context.Context, serviceID, id string) error {
 		return err
 	}
 	for _, mb := range mems {
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+id, skMember+mb.UserID)}); err != nil {
+		if err := d.del(ctx, pkOrg+serviceID+"#"+id, skMember+mb.UserID); err != nil {
 			return err
 		}
 	}
@@ -1616,12 +1451,11 @@ func (d *Dynamo) DeleteOrg(ctx context.Context, serviceID, id string) error {
 		return err
 	}
 	for _, inv := range invs {
-		if _, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+id, skInvite+inv.Email)}); err != nil {
+		if err := d.del(ctx, pkOrg+serviceID+"#"+id, skInvite+inv.Email); err != nil {
 			return err
 		}
 	}
-	_, err = d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+id, skMeta)})
-	return err
+	return d.del(ctx, pkOrg+serviceID+"#"+id, skMeta)
 }
 
 func (d *Dynamo) PutOrgMember(ctx context.Context, m OrgMember) error {
@@ -1646,15 +1480,8 @@ func (d *Dynamo) PutOrgMember(ctx context.Context, m OrgMember) error {
 }
 
 func (d *Dynamo) GetOrgMember(ctx context.Context, serviceID, orgID, userID string) (OrgMember, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+orgID, skMember+userID)})
+	it, err := getItem[memberItem](ctx, d, pkOrg+serviceID+"#"+orgID, skMember+userID)
 	if err != nil {
-		return OrgMember{}, err
-	}
-	if out.Item == nil {
-		return OrgMember{}, ErrNotFound
-	}
-	var it memberItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return OrgMember{}, err
 	}
 	return it.toMember()
@@ -1662,62 +1489,24 @@ func (d *Dynamo) GetOrgMember(ctx context.Context, serviceID, orgID, userID stri
 
 // queryMembers drains every page of a member query.
 func (d *Dynamo) queryMembers(ctx context.Context, in *dynamodb.QueryInput) ([]OrgMember, error) {
-	out := []OrgMember{}
-	for {
-		page, err := d.db.Query(ctx, in)
-		if err != nil {
-			return nil, err
-		}
-		var items []memberItem
-		if err := attributevalue.UnmarshalListOfMaps(page.Items, &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			m, err := it.toMember()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, m)
-		}
-		if page.LastEvaluatedKey == nil {
-			break
-		}
-		in.ExclusiveStartKey = page.LastEvaluatedKey
+	out, err := queryAll(ctx, d, in, memberItem.toMember)
+	if err != nil {
+		return nil, err
 	}
 	sortMembers(out)
 	return out, nil
 }
 
 func (d *Dynamo) ListOrgMembers(ctx context.Context, serviceID, orgID string) ([]OrgMember, error) {
-	return d.queryMembers(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":pk": &types.AttributeValueMemberS{Value: pkOrg + serviceID + "#" + orgID},
-			":sk": &types.AttributeValueMemberS{Value: skMember},
-		},
-	})
+	return d.queryMembers(ctx, d.byPrefix(pkOrg+serviceID+"#"+orgID, skMember))
 }
 
 func (d *Dynamo) ListUserOrgs(ctx context.Context, serviceID, userID string) ([]OrgMember, error) {
-	return d.queryMembers(ctx, &dynamodb.QueryInput{
-		TableName:                 &d.table,
-		IndexName:                 aws.String(gsi1),
-		KeyConditionExpression:    aws.String("GSI1PK = :p"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: gsiUserOrgs + serviceID + "#" + userID}},
-	})
+	return d.queryMembers(ctx, d.byGSI1(gsiUserOrgs+serviceID+"#"+userID))
 }
 
 func (d *Dynamo) DeleteOrgMember(ctx context.Context, serviceID, orgID, userID string) error {
-	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+orgID, skMember+userID),
-		ConditionExpression: aws.String("attribute_exists(PK)"),
-	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return d.delExisting(ctx, pkOrg+serviceID+"#"+orgID, skMember+userID)
 }
 
 // ── org invites (auth-service-32) ──────────────────────────────────────────
@@ -1752,29 +1541,17 @@ func (it inviteItem) toInvite() (OrgInvite, error) {
 }
 
 func (d *Dynamo) PutOrgInvite(ctx context.Context, inv OrgInvite) error {
-	item, err := attributevalue.MarshalMap(inviteItem{
+	return d.put(ctx, inviteItem{
 		PK: pkOrg + inv.ServiceID + "#" + inv.OrgID, SK: skInvite + inv.Email,
 		GSI1PK: gsiInvites + inv.ServiceID + "#" + inv.Email, GSI1SK: pkOrg + inv.OrgID,
 		Type: "org_invite", ServiceID: inv.ServiceID, OrgID: inv.OrgID, Email: inv.Email, Role: inv.Role, InvitedBy: inv.InvitedBy,
 		CreatedAt: inv.CreatedAt.UTC().Format(time.RFC3339Nano), ExpiresAt: inv.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: inv.ExpiresAt.Unix() + 60,
 	})
-	if err != nil {
-		return err
-	}
-	_, err = d.db.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.table, Item: item})
-	return err
 }
 
 func (d *Dynamo) GetOrgInvite(ctx context.Context, serviceID, orgID, email string) (OrgInvite, error) {
-	out, err := d.db.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+orgID, skInvite+email)})
+	it, err := getItem[inviteItem](ctx, d, pkOrg+serviceID+"#"+orgID, skInvite+email)
 	if err != nil {
-		return OrgInvite{}, err
-	}
-	if out.Item == nil {
-		return OrgInvite{}, ErrNotFound
-	}
-	var it inviteItem
-	if err := attributevalue.UnmarshalMap(out.Item, &it); err != nil {
 		return OrgInvite{}, err
 	}
 	return it.toInvite()
@@ -1782,60 +1559,22 @@ func (d *Dynamo) GetOrgInvite(ctx context.Context, serviceID, orgID, email strin
 
 // queryInvites drains every page of an invite query.
 func (d *Dynamo) queryInvites(ctx context.Context, in *dynamodb.QueryInput) ([]OrgInvite, error) {
-	out := []OrgInvite{}
-	for {
-		page, err := d.db.Query(ctx, in)
-		if err != nil {
-			return nil, err
-		}
-		var items []inviteItem
-		if err := attributevalue.UnmarshalListOfMaps(page.Items, &items); err != nil {
-			return nil, err
-		}
-		for _, it := range items {
-			inv, err := it.toInvite()
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, inv)
-		}
-		if page.LastEvaluatedKey == nil {
-			break
-		}
-		in.ExclusiveStartKey = page.LastEvaluatedKey
+	out, err := queryAll(ctx, d, in, inviteItem.toInvite)
+	if err != nil {
+		return nil, err
 	}
 	sortInvites(out)
 	return out, nil
 }
 
 func (d *Dynamo) ListOrgInvites(ctx context.Context, serviceID, orgID string) ([]OrgInvite, error) {
-	return d.queryInvites(ctx, &dynamodb.QueryInput{
-		TableName:              &d.table,
-		KeyConditionExpression: aws.String("PK = :pk AND begins_with(SK, :sk)"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{
-			":pk": &types.AttributeValueMemberS{Value: pkOrg + serviceID + "#" + orgID},
-			":sk": &types.AttributeValueMemberS{Value: skInvite},
-		},
-	})
+	return d.queryInvites(ctx, d.byPrefix(pkOrg+serviceID+"#"+orgID, skInvite))
 }
 
 func (d *Dynamo) ListEmailInvites(ctx context.Context, serviceID, email string) ([]OrgInvite, error) {
-	return d.queryInvites(ctx, &dynamodb.QueryInput{
-		TableName:                 &d.table,
-		IndexName:                 aws.String(gsi1),
-		KeyConditionExpression:    aws.String("GSI1PK = :p"),
-		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: gsiInvites + serviceID + "#" + email}},
-	})
+	return d.queryInvites(ctx, d.byGSI1(gsiInvites+serviceID+"#"+email))
 }
 
 func (d *Dynamo) DeleteOrgInvite(ctx context.Context, serviceID, orgID, email string) error {
-	_, err := d.db.DeleteItem(ctx, &dynamodb.DeleteItemInput{
-		TableName: &d.table, Key: dynKey(pkOrg+serviceID+"#"+orgID, skInvite+email),
-		ConditionExpression: aws.String("attribute_exists(PK)"),
-	})
-	var cond *types.ConditionalCheckFailedException
-	if errors.As(err, &cond) {
-		return ErrNotFound
-	}
-	return err
+	return d.delExisting(ctx, pkOrg+serviceID+"#"+orgID, skInvite+email)
 }

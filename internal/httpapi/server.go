@@ -9,18 +9,19 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/clientip"
 	"github.com/nathanblatter/squawk/internal/core"
 	"github.com/nathanblatter/squawk/internal/jwt"
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
 )
@@ -116,7 +117,7 @@ func (s *Server) withCommon(next http.Handler) http.Handler {
 		rw := &statusWriter{ResponseWriter: w, status: 200}
 		next.ServeHTTP(rw, r)
 		s.Log.Info("request", "method", r.Method, "path", r.URL.Path, "status", rw.status,
-			"ms", time.Since(start).Milliseconds(), "ip", clientIP(r))
+			"ms", time.Since(start).Milliseconds(), "ip", clientip.From(r))
 	})
 }
 
@@ -186,7 +187,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 401, "invalid_client", "client_id and client_secret required")
 		return
 	}
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ipKey, clientKey := "token:ip:"+ip, "token:client:"+clientID
 	if !s.Limit.Allow(r.Context(), ratelimit.TokenIP, ipKey) {
 		tooMany(w, ratelimit.TokenIP)
@@ -250,19 +251,17 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 // header, which closes CSRF without a token dance.
 func (s *Server) adminMethod(r *http.Request) string {
 	if raw, ok := bearer(r); ok && s.AdminTokenHash != "" &&
-		subtle.ConstantTimeCompare([]byte(core.HashSecret(raw)), []byte(s.AdminTokenHash)) == 1 {
+		subtle.ConstantTimeCompare([]byte(secrets.Hash(raw)), []byte(s.AdminTokenHash)) == 1 {
 		return "token"
 	}
-	if c, err := r.Cookie(sessionCookie); err == nil {
-		if sess, err := s.Owner.ValidateSession(r.Context(), c.Value); err == nil {
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.sameOrigin(r) {
-				return ""
-			}
-			if sess.Method == "" {
-				return "passkey"
-			}
-			return sess.Method // passkey | recovery
+	if sess, ok := s.consoleSession(r); ok {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !s.sameOrigin(r) {
+			return ""
 		}
+		if sess.Method == "" {
+			return "passkey"
+		}
+		return sess.Method // passkey | recovery
 	}
 	return ""
 }
@@ -295,7 +294,7 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *Server) actor(r *http.Request) core.Actor {
-	return core.Actor{ID: "admin:" + s.adminMethod(r), IP: clientIP(r)}
+	return core.Actor{ID: "admin:" + s.adminMethod(r), IP: clientip.From(r)}
 }
 
 // ── owner console ──────────────────────────────────────────────────────────
@@ -322,8 +321,8 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 	if m := s.adminMethod(r); m != "" {
 		out["authenticated"] = true
 		out["method"] = m
-		if c, err := r.Cookie(sessionCookie); err == nil && m != "token" {
-			if sess, err := s.Owner.ValidateSession(r.Context(), c.Value); err == nil {
+		if m != "token" {
+			if sess, ok := s.consoleSession(r); ok {
 				out["expires_at"] = sess.ExpiresAt.UTC().Format(time.RFC3339)
 				out["fresh"] = s.Owner.Fresh(sess)
 			}
@@ -333,8 +332,7 @@ func (s *Server) session(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, "login:ip:"+clientIP(r)) {
-		tooMany(w, ratelimit.LoginIP)
+	if _, ok := s.loginGate(w, r); !ok {
 		return
 	}
 	opts, chID, err := s.Owner.BeginLogin(r.Context())
@@ -351,9 +349,8 @@ func (s *Server) loginBegin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) loginFinish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	tok, exp, err := s.Owner.FinishLogin(r.Context(), r.URL.Query().Get("challenge"), r)
@@ -406,9 +403,8 @@ func (s *Server) passkeyBegin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) passkeyFinish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	q := r.URL.Query()
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	pk, err := s.Owner.FinishRegistration(r.Context(), q.Get("challenge"), q.Get("name"), r)
@@ -442,7 +438,7 @@ func (s *Server) recoveryStatus(w http.ResponseWriter, r *http.Request) {
 // recoveryGenerate replaces the code set. The plain codes are in this
 // response and nowhere else.
 func (s *Server) recoveryGenerate(w http.ResponseWriter, r *http.Request) {
-	codes, err := s.Owner.GenerateRecoveryCodes(r.Context(), clientIP(r))
+	codes, err := s.Owner.GenerateRecoveryCodes(r.Context(), clientip.From(r))
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -452,16 +448,15 @@ func (s *Server) recoveryGenerate(w http.ResponseWriter, r *http.Request) {
 
 // recoverLogin opens a recovery session from a code. Public, rate limited.
 func (s *Server) recoverLogin(w http.ResponseWriter, r *http.Request) {
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	var in struct{ Code string }
 	if !readJSON(w, r, &in) {
 		return
 	}
-	tok, exp, err := s.Owner.RecoverLogin(r.Context(), in.Code, clientIP(r))
+	tok, exp, err := s.Owner.RecoverLogin(r.Context(), in.Code, clientip.From(r))
 	if errors.Is(err, owner.ErrRecoveryInvalid) {
 		s.Limit.Fail(r.Context(), ratelimit.LoginIP, ipKey)
 		writeJSON(w, 401, map[string]string{"error": "recovery_code_rejected"})
@@ -478,7 +473,7 @@ func (s *Server) recoverLogin(w http.ResponseWriter, r *http.Request) {
 // logoutEverywhere (auth-service-11) kills every console session and every
 // connector refresh token the owner holds, including the caller's.
 func (s *Server) logoutEverywhere(w http.ResponseWriter, r *http.Request) {
-	if err := s.Owner.LogoutEverywhere(r.Context(), clientIP(r)); err != nil {
+	if err := s.Owner.LogoutEverywhere(r.Context(), clientip.From(r)); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -497,11 +492,7 @@ func (s *Server) audit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": "month must be YYYY-MM"})
 		return
 	}
-	limit := 50
-	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 && n <= 200 {
-		limit = n
-	}
-	events, next, err := s.Core.Store.ListAudit(r.Context(), month, limit, q.Get("cursor"))
+	events, next, err := s.Core.Store.ListAudit(r.Context(), month, pageLimit(r), q.Get("cursor"))
 	if err != nil {
 		s.fail(w, err)
 		return
@@ -529,16 +520,10 @@ func (s *Server) createService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc, err := s.Core.CreateService(r.Context(), in.Name, in.Slug, s.actor(r))
-	switch {
-	case errors.Is(err, core.ErrInvalidName), errors.Is(err, core.ErrInvalidSlug):
-		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": err.Error()})
-	case errors.Is(err, core.ErrSlugTaken):
-		writeJSON(w, 409, map[string]string{"error": "slug_taken"})
-	case err != nil:
-		s.fail(w, err)
-	default:
-		writeJSON(w, 201, serviceJSON(svc))
+	if s.coreFail(w, err) {
+		return
 	}
+	writeJSON(w, 201, serviceJSON(svc))
 }
 
 func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
@@ -556,7 +541,7 @@ func (s *Server) listServices(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) getService(w http.ResponseWriter, r *http.Request) {
 	svc, err := s.Core.GetService(r.Context(), r.PathValue("id"))
-	if s.notFoundOrFail(w, err) {
+	if s.coreFail(w, err) {
 		return
 	}
 	writeJSON(w, 200, serviceJSON(svc))
@@ -564,7 +549,7 @@ func (s *Server) getService(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) mintCredential(w http.ResponseWriter, r *http.Request) {
 	raw, cred, err := s.Core.MintCredential(r.Context(), r.PathValue("id"), s.actor(r))
-	if s.notFoundOrFail(w, err) {
+	if s.coreFail(w, err) {
 		return
 	}
 	out := credentialJSON(cred)
@@ -574,7 +559,7 @@ func (s *Server) mintCredential(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listCredentials(w http.ResponseWriter, r *http.Request) {
 	creds, err := s.Core.ListCredentials(r.Context(), r.PathValue("id"))
-	if s.notFoundOrFail(w, err) {
+	if s.coreFail(w, err) {
 		return
 	}
 	out := make([]map[string]any, 0, len(creds))
@@ -605,7 +590,7 @@ func (s *Server) oauthMetadata(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) oauthRegister(w http.ResponseWriter, r *http.Request) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	// Registrations are cheap to spam; count every one against the IP.
 	key := "oauth:register:ip:" + ip
 	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, key) {
@@ -635,7 +620,7 @@ func (s *Server) oauthRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
-	out, err := s.OAuth.BeginAuthorize(r.Context(), oauth.ParseAuthz(r.URL.Query()), clientIP(r))
+	out, err := s.OAuth.BeginAuthorize(r.Context(), oauth.ParseAuthz(r.URL.Query()), clientip.From(r))
 	if s.oauthFail(w, err) {
 		return
 	}
@@ -652,7 +637,7 @@ func (s *Server) oauthAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) oauthToken(w http.ResponseWriter, r *http.Request, req oauth.TokenRequest) {
-	ip := clientIP(r)
+	ip := clientip.From(r)
 	ipKey := "token:ip:" + ip
 	if !s.Limit.Allow(r.Context(), ratelimit.TokenIP, ipKey) {
 		tooMany(w, ratelimit.TokenIP)
@@ -685,11 +670,9 @@ func (s *Server) requireFresh(allowToken bool, next http.HandlerFunc) http.Handl
 			writeJSON(w, 401, map[string]string{"error": "passkey_required"})
 			return
 		case "passkey":
-			if c, err := r.Cookie(sessionCookie); err == nil {
-				if sess, err := s.Owner.ValidateSession(r.Context(), c.Value); err == nil && s.Owner.Fresh(sess) {
-					next(w, r)
-					return
-				}
+			if sess, ok := s.consoleSession(r); ok && s.Owner.Fresh(sess) {
+				next(w, r)
+				return
 			}
 			writeJSON(w, 401, map[string]string{"error": "step_up_required"})
 		case "recovery":
@@ -721,9 +704,8 @@ func (s *Server) stepUpFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "passkey_required"})
 		return
 	}
-	ipKey := "login:ip:" + clientIP(r)
-	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, ipKey) {
-		tooMany(w, ratelimit.LoginIP)
+	ipKey, ok := s.loginGate(w, r)
+	if !ok {
 		return
 	}
 	err = s.Owner.FinishStepUp(r.Context(), r.URL.Query().Get("challenge"), c.Value, r)
@@ -756,12 +738,12 @@ func (s *Server) pendingApproval(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) approve(w http.ResponseWriter, r *http.Request) {
-	loc, err := s.OAuth.Approve(r.Context(), r.PathValue("id"), clientIP(r))
+	loc, err := s.OAuth.Approve(r.Context(), r.PathValue("id"), clientip.From(r))
 	s.approvalResult(w, loc, err)
 }
 
 func (s *Server) deny(w http.ResponseWriter, r *http.Request) {
-	loc, err := s.OAuth.Deny(r.Context(), r.PathValue("id"), clientIP(r))
+	loc, err := s.OAuth.Deny(r.Context(), r.PathValue("id"), clientip.From(r))
 	s.approvalResult(w, loc, err)
 }
 
@@ -782,24 +764,15 @@ func (s *Server) addResource(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	err := s.Core.AddResource(r.Context(), r.PathValue("id"), strings.TrimSpace(in.Resource), s.actor(r))
-	switch {
-	case errors.Is(err, core.ErrInvalidResource):
-		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": err.Error()})
-	case errors.Is(err, core.ErrResourceTaken):
-		writeJSON(w, 409, map[string]string{"error": "resource_taken"})
-	case errors.Is(err, core.ErrServiceNotFound):
-		writeJSON(w, 404, map[string]string{"error": "not_found"})
-	case err != nil:
-		s.fail(w, err)
-	default:
-		svc, err := s.Core.GetService(r.Context(), r.PathValue("id"))
-		if err != nil {
-			s.fail(w, err)
-			return
-		}
-		writeJSON(w, 200, serviceJSON(svc))
+	if s.coreFail(w, s.Core.AddResource(r.Context(), r.PathValue("id"), strings.TrimSpace(in.Resource), s.actor(r))) {
+		return
 	}
+	svc, err := s.Core.GetService(r.Context(), r.PathValue("id"))
+	if err != nil {
+		s.fail(w, err)
+		return
+	}
+	writeJSON(w, 200, serviceJSON(svc))
 }
 
 func (s *Server) setPermissions(w http.ResponseWriter, r *http.Request) {
@@ -811,16 +784,10 @@ func (s *Server) setPermissions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	svc, err := s.Core.SetPermissions(r.Context(), r.PathValue("id"), in.Scopes, in.Roles, s.actor(r))
-	switch {
-	case errors.Is(err, core.ErrInvalidScope), errors.Is(err, core.ErrInvalidRole):
-		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": err.Error()})
-	case errors.Is(err, core.ErrServiceNotFound):
-		writeJSON(w, 404, map[string]string{"error": "not_found"})
-	case err != nil:
-		s.fail(w, err)
-	default:
-		writeJSON(w, 200, serviceJSON(svc))
+	if s.coreFail(w, err) {
+		return
 	}
+	writeJSON(w, 200, serviceJSON(svc))
 }
 
 // oauthFail writes an *oauth.Error or a 500; returns true when it wrote.
@@ -843,16 +810,47 @@ func (s *Server) oauthFail(w http.ResponseWriter, err error) bool {
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
-func (s *Server) notFoundOrFail(w http.ResponseWriter, err error) bool {
-	if errors.Is(err, core.ErrServiceNotFound) {
+// coreFail maps core-package errors to responses; returns true when it wrote.
+// Credential errors are not here: the token endpoint and the console answer
+// them differently.
+func (s *Server) coreFail(w http.ResponseWriter, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, core.ErrServiceNotFound):
 		writeJSON(w, 404, map[string]string{"error": "not_found"})
-		return true
-	}
-	if err != nil {
+	case errors.Is(err, core.ErrInvalidName), errors.Is(err, core.ErrInvalidSlug), errors.Is(err, core.ErrInvalidResource),
+		errors.Is(err, core.ErrInvalidScope), errors.Is(err, core.ErrInvalidRole), errors.Is(err, core.ErrInvalidLogin):
+		writeJSON(w, 400, map[string]string{"error": "invalid_request", "detail": err.Error()})
+	case errors.Is(err, core.ErrSlugTaken):
+		writeJSON(w, 409, map[string]string{"error": "slug_taken"})
+	case errors.Is(err, core.ErrResourceTaken):
+		writeJSON(w, 409, map[string]string{"error": "resource_taken"})
+	default:
 		s.fail(w, err)
-		return true
 	}
-	return false
+	return true
+}
+
+// loginGate applies the per-address limit on sign-in attempts. It returns the
+// counter key for Limit.Fail, or false after answering 429.
+func (s *Server) loginGate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	key := "login:ip:" + clientip.From(r)
+	if !s.Limit.Allow(r.Context(), ratelimit.LoginIP, key) {
+		tooMany(w, ratelimit.LoginIP)
+		return "", false
+	}
+	return key, true
+}
+
+// consoleSession resolves the request's console cookie to a live session.
+func (s *Server) consoleSession(r *http.Request) (store.Session, bool) {
+	c, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return store.Session{}, false
+	}
+	sess, err := s.Owner.ValidateSession(r.Context(), c.Value)
+	return sess, err == nil
 }
 
 func (s *Server) fail(w http.ResponseWriter, err error) {
@@ -933,22 +931,6 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 		return false
 	}
 	return true
-}
-
-// clientIP prefers the first X-Forwarded-For hop (API Gateway sets it from the
-// real source), then RemoteAddr.
-func clientIP(r *http.Request) string {
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if first, _, ok := strings.Cut(xff, ","); ok {
-			return strings.TrimSpace(first)
-		}
-		return strings.TrimSpace(xff)
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
 }
 
 type serviceInfo struct {

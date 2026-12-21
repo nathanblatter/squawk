@@ -3,60 +3,23 @@ package users
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
-	"github.com/fxamacker/cbor/v2"
 	"github.com/go-webauthn/webauthn/protocol"
 
 	"github.com/nathanblatter/squawk/internal/store"
+	"github.com/nathanblatter/squawk/internal/watest"
 )
 
-// attestation builds the body a browser would post after
-// navigator.credentials.create: a fresh ES256 credential with "none"
-// attestation, user present and verified, for the given creation options.
+// attestation is the request a browser would post after
+// navigator.credentials.create for the given creation options.
 func attestation(t *testing.T, opts *protocol.CredentialCreation, origin string) *http.Request {
 	t.Helper()
-	enc := base64.RawURLEncoding.EncodeToString
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	x, y := key.X.FillBytes(make([]byte, 32)), key.Y.FillBytes(make([]byte, 32))
-	cose, err := cbor.Marshal(map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y})
-	if err != nil {
-		t.Fatal(err)
-	}
-	credID := make([]byte, 16)
-	_, _ = rand.Read(credID)
-	rp := sha256.Sum256([]byte(opts.Response.RelyingParty.ID))
-	var auth bytes.Buffer
-	auth.Write(rp[:])
-	auth.WriteByte(0x45)           // user present, user verified, attested credential data
-	auth.Write([]byte{0, 0, 0, 0}) // sign count
-	auth.Write(make([]byte, 16))   // aaguid
-	_ = binary.Write(&auth, binary.BigEndian, uint16(len(credID)))
-	auth.Write(credID)
-	auth.Write(cose)
-	obj, err := cbor.Marshal(map[string]any{"fmt": "none", "attStmt": map[string]any{}, "authData": auth.Bytes()})
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, _ := json.Marshal(map[string]any{"type": "webauthn.create", "challenge": opts.Response.Challenge.String(), "origin": origin})
-	body, _ := json.Marshal(map[string]any{
-		"id": enc(credID), "rawId": enc(credID), "type": "public-key",
-		"response": map[string]any{"clientDataJSON": enc(client), "attestationObject": enc(obj)},
-	})
+	body := watest.Attestation(t, opts.Response.RelyingParty.ID, opts.Response.Challenge.String(), origin)
 	return httptest.NewRequest("POST", "/", bytes.NewReader(body))
 }
 

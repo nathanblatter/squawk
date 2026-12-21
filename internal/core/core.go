@@ -5,12 +5,7 @@ package core
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base32"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -20,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nathanblatter/squawk/internal/jwt"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 	"github.com/nathanblatter/squawk/internal/store"
 )
@@ -87,7 +83,7 @@ func (c *Core) CreateService(ctx context.Context, name, slug string, by Actor) (
 		return store.Service{}, ErrInvalidSlug
 	}
 	svc := store.Service{
-		ID: "svc_" + randomBase32(16), Slug: slug, Name: name, Status: "active", CreatedAt: c.Now(),
+		ID: "svc_" + secrets.Base32(16), Slug: slug, Name: name, Status: "active", CreatedAt: c.Now(),
 	}
 	if err := c.Store.CreateService(ctx, svc); err != nil {
 		if errors.Is(err, store.ErrConflict) {
@@ -119,11 +115,11 @@ func (c *Core) MintCredential(ctx context.Context, serviceID string, by Actor) (
 	if _, err := c.GetService(ctx, serviceID); err != nil {
 		return "", store.Credential{}, err
 	}
-	credID := randomBase32(12)
-	secret := randomBase64(32)
+	credID := secrets.Base32(12)
+	secret := secrets.Token()
 	raw = credPrefix + credID + "_" + secret
 	cred = store.Credential{
-		ID: credID, ServiceID: serviceID, Hash: HashSecret(raw), Last4: secret[len(secret)-4:], CreatedAt: c.Now(),
+		ID: credID, ServiceID: serviceID, Hash: secrets.Hash(raw), Last4: secret[len(secret)-4:], CreatedAt: c.Now(),
 	}
 	if err := c.Store.PutCredential(ctx, cred); err != nil {
 		return "", store.Credential{}, err
@@ -182,7 +178,7 @@ func (c *Core) ExchangeCredential(ctx context.Context, serviceID, rawCredential 
 		return Token{}, err
 	}
 	// Compare before any other check so timing is identical for all denials.
-	match := subtle.ConstantTimeCompare([]byte(cred.Hash), []byte(HashSecret(rawCredential))) == 1
+	match := subtle.ConstantTimeCompare([]byte(cred.Hash), []byte(secrets.Hash(rawCredential))) == 1
 	if !match || cred.ServiceID != serviceID {
 		return deny("hash mismatch")
 	}
@@ -223,11 +219,7 @@ func (c *Core) VerifyToken(token, audience string) (jwt.Claims, error) {
 // connector authorization requests can be mapped to it.
 func (c *Core) AddResource(ctx context.Context, serviceID, resource string, by Actor) error {
 	u, err := url.Parse(resource)
-	if err != nil || u.Host == "" || u.Fragment != "" {
-		return ErrInvalidResource
-	}
-	localDev := u.Scheme == "http" && u.Hostname() == "localhost"
-	if u.Scheme != "https" && !localDev {
+	if err != nil || u.Host == "" || u.Fragment != "" || !allowedScheme(u) {
 		return ErrInvalidResource
 	}
 	err = c.Store.AddServiceResource(ctx, serviceID, resource)
@@ -418,12 +410,6 @@ func (c *Core) VerifyServiceToken(token string) (serviceID string, claims jwt.Cl
 // JWKS publishes the ring's public keys.
 func (c *Core) JWKS() jwt.JWKS { return jwt.BuildJWKS(c.Ring) }
 
-// HashSecret is the at-rest form of any secret: hex SHA-256.
-func HashSecret(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
 func (c *Core) audit(ctx context.Context, kind string, by Actor, serviceID, detail string) {
 	e := store.AuditEvent{At: c.Now(), Kind: kind, Actor: by.ID, ServiceID: serviceID, Detail: detail, IP: by.IP}
 	if err := c.Store.AppendAudit(ctx, e); err != nil {
@@ -443,22 +429,4 @@ func parseCredentialID(raw string) (string, bool) {
 		return "", false
 	}
 	return id, true
-}
-
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-func randomBase32(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic(fmt.Sprintf("core: crypto/rand failed: %v", err))
-	}
-	return strings.ToLower(b32.EncodeToString(buf))[:n]
-}
-
-func randomBase64(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic(fmt.Sprintf("core: crypto/rand failed: %v", err))
-	}
-	return base64.RawURLEncoding.EncodeToString(buf)
 }

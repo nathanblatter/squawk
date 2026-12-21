@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/signer"
 )
 
@@ -85,8 +86,8 @@ func TestRejects(t *testing.T) {
 
 func TestAlgNoneRejected(t *testing.T) {
 	ring := newRing(t, "k1")
-	hdr := b64([]byte(`{"alg":"none","kid":"k1"}`))
-	body := b64([]byte(`{"iss":"iss","sub":"s","aud":"aud","exp":9999999999}`))
+	hdr := secrets.B64([]byte(`{"alg":"none","kid":"k1"}`))
+	body := secrets.B64([]byte(`{"iss":"iss","sub":"s","aud":"aud","exp":9999999999}`))
 	_, err := Verify(hdr+"."+body+".", ring.Lookup, time.Now(), "iss", "aud")
 	if !errors.Is(err, ErrMalformed) {
 		t.Fatalf("alg=none accepted: %v", err)

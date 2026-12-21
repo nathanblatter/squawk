@@ -21,6 +21,7 @@ import (
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
 )
@@ -250,7 +251,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 // header, which closes CSRF without a token dance.
 func (s *Server) adminMethod(r *http.Request) string {
 	if raw, ok := bearer(r); ok && s.AdminTokenHash != "" &&
-		subtle.ConstantTimeCompare([]byte(core.HashSecret(raw)), []byte(s.AdminTokenHash)) == 1 {
+		subtle.ConstantTimeCompare([]byte(secrets.Hash(raw)), []byte(s.AdminTokenHash)) == 1 {
 		return "token"
 	}
 	if c, err := r.Cookie(sessionCookie); err == nil {

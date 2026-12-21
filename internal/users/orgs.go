@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -62,7 +63,7 @@ func (u *Users) CreateOrg(ctx context.Context, svc store.Service, name, creatorI
 	if _, err := u.Get(ctx, svc.ID, creatorID); err != nil {
 		return store.Org{}, err
 	}
-	org := store.Org{ID: "org_" + randomBase32(16), ServiceID: svc.ID, Name: name, Status: "active", CreatedAt: u.Now()}
+	org := store.Org{ID: "org_" + secrets.Base32(16), ServiceID: svc.ID, Name: name, Status: "active", CreatedAt: u.Now()}
 	if err := u.Store.CreateOrg(ctx, org); err != nil {
 		return store.Org{}, err
 	}

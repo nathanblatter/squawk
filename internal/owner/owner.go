@@ -9,8 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +24,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/nathanblatter/squawk/internal/clientip"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -232,7 +231,7 @@ func (o *Owner) FinishRegistration(ctx context.Context, challengeID, name string
 	if len(name) > 60 {
 		name = name[:60]
 	}
-	pk := store.Passkey{ID: b64(cred.ID), Name: name, CreatedAt: o.Now(), Data: data}
+	pk := store.Passkey{ID: secrets.B64(cred.ID), Name: name, CreatedAt: o.Now(), Data: data}
 	if err := o.Store.PutPasskey(ctx, pk); err != nil {
 		return store.Passkey{}, err
 	}
@@ -304,11 +303,11 @@ func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess
 		return "", ErrCeremony
 	}
 	if cred.Authenticator.CloneWarning {
-		o.audit(ctx, deniedKind, "clone warning on pk="+b64(cred.ID), ip)
+		o.audit(ctx, deniedKind, "clone warning on pk="+secrets.B64(cred.ID), ip)
 		return "", ErrCeremony
 	}
 	for _, k := range keys {
-		if k.ID == b64(cred.ID) {
+		if k.ID == secrets.B64(cred.ID) {
 			data, err := json.Marshal(cred)
 			if err != nil {
 				return "", err
@@ -319,7 +318,7 @@ func (o *Owner) verifyAssertion(ctx context.Context, wa *webauthn.WebAuthn, sess
 			}
 		}
 	}
-	return b64(cred.ID), nil
+	return secrets.B64(cred.ID), nil
 }
 
 // ── owner sign-in on a product's login page ────────────────────────────────
@@ -374,10 +373,10 @@ func (o *Owner) FinishLoginFor(ctx context.Context, svc store.Service, challenge
 }
 
 func (o *Owner) openSession(ctx context.Context, method, ip string) (string, time.Time, error) {
-	token := randomToken()
+	token := secrets.Token()
 	now := o.Now()
 	expires := now.Add(SessionTTL)
-	sess := store.Session{Hash: hash(token), CreatedAt: now, ExpiresAt: expires, IP: ip, Method: method}
+	sess := store.Session{Hash: secrets.Hash(token), CreatedAt: now, ExpiresAt: expires, IP: ip, Method: method}
 	if method == "passkey" {
 		sess.VerifiedAt = now // a login is itself a fresh assertion
 	}
@@ -409,7 +408,7 @@ func (o *Owner) FinishStepUp(ctx context.Context, challengeID, sessionToken stri
 	if err != nil {
 		return err
 	}
-	if err := o.Store.TouchSessionVerified(ctx, hash(sessionToken), o.Now()); err != nil {
+	if err := o.Store.TouchSessionVerified(ctx, secrets.Hash(sessionToken), o.Now()); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ErrSessionInvalid
 		}
@@ -456,7 +455,7 @@ func (o *Owner) GenerateRecoveryCodes(ctx context.Context, ip string) ([]string,
 	for len(codes) < RecoveryCodeCount {
 		c := recoveryCode()
 		codes = append(codes, c)
-		hashes = append(hashes, hash(normalizeRecovery(c)))
+		hashes = append(hashes, secrets.Hash(normalizeRecovery(c)))
 	}
 	if err := o.Store.ReplaceRecoveryCodes(ctx, hashes, o.Now()); err != nil {
 		return nil, err
@@ -473,7 +472,7 @@ func (o *Owner) RecoverLogin(ctx context.Context, code, ip string) (token string
 		o.audit(ctx, "recovery.denied", "malformed code", ip)
 		return "", time.Time{}, ErrRecoveryInvalid
 	}
-	err = o.Store.ConsumeRecoveryCode(ctx, hash(norm), o.Now())
+	err = o.Store.ConsumeRecoveryCode(ctx, secrets.Hash(norm), o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		o.audit(ctx, "recovery.denied", "unknown or used code", ip)
 		return "", time.Time{}, ErrRecoveryInvalid
@@ -516,7 +515,7 @@ func (o *Owner) ValidateSession(ctx context.Context, token string) (store.Sessio
 	if token == "" {
 		return store.Session{}, ErrSessionInvalid
 	}
-	s, err := o.Store.GetSession(ctx, hash(token), o.Now())
+	s, err := o.Store.GetSession(ctx, secrets.Hash(token), o.Now())
 	if errors.Is(err, store.ErrNotFound) {
 		return store.Session{}, ErrSessionInvalid
 	}
@@ -549,7 +548,7 @@ func (o *Owner) Logout(ctx context.Context, token string) error {
 	if token == "" {
 		return nil
 	}
-	return o.Store.DeleteSession(ctx, hash(token))
+	return o.Store.DeleteSession(ctx, secrets.Hash(token))
 }
 
 // challenge is what a CHALLENGE# row holds for the owner: the WebAuthn session
@@ -571,7 +570,7 @@ func (o *Owner) saveChallengeFor(ctx context.Context, ch challenge) (string, err
 	if err != nil {
 		return "", err
 	}
-	id := randomToken()
+	id := secrets.Token()
 	return id, o.Store.PutChallenge(ctx, id, data, o.Now().Add(ChallengeTTL))
 }
 
@@ -610,19 +609,4 @@ func (o *Owner) audit(ctx context.Context, kind, detail, ip string) {
 	if err := o.Store.AppendAudit(ctx, e); err != nil {
 		o.Log.Error("audit write failed", "kind", kind, "err", err)
 	}
-}
-
-func hash(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
-
-func randomToken() string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("owner: crypto/rand failed: %v", err))
-	}
-	return b64(b[:])
 }

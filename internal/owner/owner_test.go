@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -186,8 +187,8 @@ func TestSessions(t *testing.T) {
 	o, mem := newOwner(t)
 	ctx := context.Background()
 	now := o.Now()
-	tok := randomToken()
-	_ = mem.PutSession(ctx, store.Session{Hash: hash(tok), CreatedAt: now, ExpiresAt: now.Add(SessionTTL)})
+	tok := secrets.Token()
+	_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash(tok), CreatedAt: now, ExpiresAt: now.Add(SessionTTL)})
 	if _, err := o.ValidateSession(ctx, tok); err != nil {
 		t.Fatal(err)
 	}
@@ -271,8 +272,8 @@ func TestLogoutEverywhere(t *testing.T) {
 	o, mem := newOwner(t)
 	ctx := context.Background()
 	now := o.Now()
-	old := randomToken()
-	_ = mem.PutSession(ctx, store.Session{Hash: hash(old), CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(SessionTTL)})
+	old := secrets.Token()
+	_ = mem.PutSession(ctx, store.Session{Hash: secrets.Hash(old), CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(SessionTTL)})
 	if _, err := o.ValidateSession(ctx, old); err != nil {
 		t.Fatal(err)
 	}

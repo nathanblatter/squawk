@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -162,7 +163,7 @@ func (u *Users) newPasswordUser(ctx context.Context, svc store.Service, in Passw
 		roles = append([]string(nil), in.Roles...)
 	}
 	user := store.User{
-		ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: MethodPassword, Identity: usernameIdentity + key,
+		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodPassword, Identity: usernameIdentity + key,
 		Username: display, PasswordHash: hash, Email: email, Name: strings.TrimSpace(in.Name), Roles: roles, Status: "active", CreatedAt: u.Now(),
 		EmailVerified: true, // the owner vouches; a name-only account has nothing to verify
 	}

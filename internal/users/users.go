@@ -9,8 +9,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base32"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +24,7 @@ import (
 	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/nathanblatter/squawk/internal/clientip"
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -163,7 +162,7 @@ func (u *Users) newUser(ctx context.Context, svc store.Service, method, email, n
 		identity = emailCode + email
 	}
 	user := store.User{
-		ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: method, Identity: identity,
+		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: method, Identity: identity,
 		Email: email, Name: strings.TrimSpace(name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 		EmailVerified: verified,
 	}
@@ -468,7 +467,7 @@ func (u *Users) FinishRegisterPasskey(ctx context.Context, svc store.Service, ch
 		}
 		u.audit(ctx, "user.invite.redeem", svc.ID, user.ID, "", clientip.From(r))
 	}
-	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: b64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
+	pk := store.UserPasskey{ServiceID: svc.ID, UserID: user.ID, ID: secrets.B64(cred.ID), Name: name, CreatedAt: u.Now(), Data: data}
 	if err := u.Store.PutUserPasskey(ctx, pk); err != nil {
 		return store.UserPasskey{}, "", err
 	}
@@ -520,7 +519,7 @@ func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, chall
 	var matched store.User
 	var matchedKey store.UserPasskey
 	handler := func(rawID, userHandle []byte) (webauthn.User, error) {
-		pk, err := u.Store.GetUserPasskeyByCred(ctx, svc.ID, b64(rawID))
+		pk, err := u.Store.GetUserPasskeyByCred(ctx, svc.ID, secrets.B64(rawID))
 		if err != nil {
 			return nil, errors.New("unknown credential")
 		}
@@ -611,7 +610,7 @@ func (u *Users) LoginGoogle(ctx context.Context, svc store.Service, g GoogleIden
 			return store.User{}, ErrSignupClosed
 		}
 		user = store.User{
-			ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: MethodGoogle, Identity: identity,
+			ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodGoogle, Identity: identity,
 			Email: email, Name: strings.TrimSpace(g.Name), Roles: append([]string(nil), svc.DefaultRoles...), Status: "active", CreatedAt: u.Now(),
 			EmailVerified: true, // Google asserted email_verified
 		}
@@ -886,7 +885,7 @@ func (u *Users) FinishVerifyEmail(ctx context.Context, svc store.Service, userID
 // it. bodyFmt has one %s for the code.
 func (u *Users) sendCode(ctx context.Context, svc store.Service, c challengeData, subject, bodyFmt string) (string, error) {
 	code := randomDigits(6)
-	id := "u" + randomToken()
+	id := "u" + secrets.Token()
 	c.CodeHash = hashCode(id, code)
 	c.Expires = u.Now().Add(CodeTTL)
 	if err := u.putChallenge(ctx, id, c, c.Expires); err != nil {
@@ -922,7 +921,7 @@ func (u *Users) checkCode(ctx context.Context, svc store.Service, challengeID, k
 
 func hashCode(challengeID, code string) string {
 	sum := sha256.Sum256([]byte(challengeID + ":" + code))
-	return b64(sum[:])
+	return secrets.B64(sum[:])
 }
 
 // randomDigits returns n uniformly random decimal digits.
@@ -961,7 +960,7 @@ type challengeData struct {
 }
 
 func (u *Users) saveChallenge(ctx context.Context, c challengeData) (string, error) {
-	id := "u" + randomToken()
+	id := "u" + secrets.Token()
 	return id, u.putChallenge(ctx, id, c, u.Now().Add(ChallengeTTL))
 }
 
@@ -1029,24 +1028,4 @@ func normalizeEmail(s string) (string, error) {
 		return "", ErrInvalidEmail
 	}
 	return s, nil
-}
-
-func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
-
-func randomToken() string {
-	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
-	}
-	return base64.RawURLEncoding.EncodeToString(b[:])
-}
-
-var b32 = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-func randomBase32(n int) string {
-	buf := make([]byte, n)
-	if _, err := rand.Read(buf); err != nil {
-		panic(fmt.Sprintf("users: crypto/rand failed: %v", err))
-	}
-	return strings.ToLower(b32.EncodeToString(buf))[:n]
 }

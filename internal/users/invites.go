@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-webauthn/webauthn/protocol"
 
+	"github.com/nathanblatter/squawk/internal/secrets"
 	"github.com/nathanblatter/squawk/internal/store"
 )
 
@@ -70,7 +71,7 @@ type InviteRequest struct {
 
 func inviteID(token string) string {
 	sum := sha256.Sum256([]byte(token))
-	return inviteIDPrefix + b64(sum[:])
+	return inviteIDPrefix + secrets.B64(sum[:])
 }
 
 // MintPasskeyInvite finds or creates the name-based passkey account for
@@ -110,7 +111,7 @@ func (u *Users) MintPasskeyInvite(ctx context.Context, svc store.Service, in Inv
 	case user.Status != "active":
 		return PasskeyInvite{}, ErrDisabled
 	}
-	token := inviteTokenPrefix + randomToken()
+	token := inviteTokenPrefix + secrets.Token()
 	id := inviteID(token)
 	expires := u.Now().Add(ttl)
 	if err := u.putChallenge(ctx, id, challengeData{Kind: kindPasskeyInvite, ServiceID: svc.ID, UserID: user.ID, Expires: expires}, expires); err != nil {
@@ -131,7 +132,7 @@ func (u *Users) newInvitedUser(ctx context.Context, svc store.Service, display, 
 		roles = append([]string(nil), in.Roles...)
 	}
 	user := store.User{
-		ID: "usr_" + randomBase32(16), ServiceID: svc.ID, Method: MethodPasskey, Identity: usernameIdentity + key,
+		ID: "usr_" + secrets.Base32(16), ServiceID: svc.ID, Method: MethodPasskey, Identity: usernameIdentity + key,
 		Username: display, Name: strings.TrimSpace(in.Name), Roles: roles, Status: "active", CreatedAt: u.Now(),
 		EmailVerified: true, // a name-only account has nothing to verify; the product vouches for who holds the link
 	}

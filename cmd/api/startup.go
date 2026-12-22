@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -31,33 +32,47 @@ type startup struct {
 }
 
 // loadStartup fetches the signing keys' public halves, the admin token hash
-// and the Google client secret. A signing key or admin hash that cannot be
-// read fails startup, the signing key's error first; an unreadable Google
-// secret is logged and leaves Sign in with Google off.
+// and the Google client secret. The three reads go to AWS at the same time:
+// a cold start waits for the slowest of them, not for their sum.
+//
+// The outcome does not depend on which read finishes first. Every read is
+// waited for, then judged in a fixed order: a signing key that cannot be
+// read fails startup, then an admin hash that cannot be read; an unreadable
+// Google secret is logged and leaves Sign in with Google off. A failed
+// start returns nothing and logs nothing here.
 func loadStartup(ctx context.Context, cfg config.Config, log *slog.Logger, kmsClient signer.KMSAPI, params paramAPI) (startup, error) {
-	ring, err := buildRing(ctx, cfg, kmsClient)
-	if err != nil {
-		return startup{}, err
-	}
-	adminHash := ""
+	var (
+		wg                      sync.WaitGroup
+		ring                    *signer.Ring
+		adminHash, googleSecret string
+		ringErr, adminErr       error
+		googleErr               error
+	)
+	wg.Go(func() { ring, ringErr = buildRing(ctx, cfg, kmsClient) })
 	switch {
 	case cfg.AdminToken != "":
 		adminHash = secrets.Hash(cfg.AdminToken)
 	case cfg.AdminTokenHashParam != "":
-		if adminHash, err = readParam(ctx, params, cfg.AdminTokenHashParam); err != nil {
-			return startup{}, err
-		}
+		wg.Go(func() { adminHash, adminErr = readParam(ctx, params, cfg.AdminTokenHashParam) })
 	}
-	googleSecret := ""
 	if cfg.GoogleClientID != "" {
 		googleSecret = cfg.GoogleClientSecret
 		if cfg.GoogleClientSecretParam != "" {
-			if googleSecret, err = readParam(ctx, params, cfg.GoogleClientSecretParam); err != nil {
-				// A missing secret must not take the whole API down; Google login stays off.
-				log.Error("google client secret unavailable; Sign in with Google disabled", "err", err)
-				googleSecret = ""
-			}
+			wg.Go(func() { googleSecret, googleErr = readParam(ctx, params, cfg.GoogleClientSecretParam) })
 		}
+	}
+	wg.Wait()
+
+	if ringErr != nil {
+		return startup{}, ringErr
+	}
+	if adminErr != nil {
+		return startup{}, adminErr
+	}
+	if googleErr != nil {
+		// A missing secret must not take the whole API down; Google login stays off.
+		log.Error("google client secret unavailable; Sign in with Google disabled", "err", googleErr)
+		googleSecret = ""
 	}
 	return startup{ring: ring, adminHash: adminHash, googleSecret: googleSecret}, nil
 }

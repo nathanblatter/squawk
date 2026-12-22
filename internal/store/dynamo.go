@@ -471,10 +471,19 @@ func (d *Dynamo) ListPasskeys(ctx context.Context) ([]Passkey, error) {
 	return keys, nil
 }
 
+// ttlMargin is how many seconds past a row's expiry its table-TTL attribute
+// is set. DynamoDB only reaps on that attribute (within ~48h); reads decide
+// expiry themselves with expired(), so the margin just keeps the reaper from
+// ever running ahead of them.
+const ttlMargin = 60
+
+// tableTTL is the table-TTL attribute (epoch seconds) for a row expiring at exp.
+func tableTTL(exp time.Time) int64 { return exp.Unix() + ttlMargin }
+
 func (d *Dynamo) PutChallenge(ctx context.Context, id string, data []byte, expires time.Time) error {
 	return d.put(ctx, expiringItem{
 		PK: pkChallenge + id, SK: skMeta, Type: "challenge", Data: data,
-		ExpiresAt: expires.UTC().Format(time.RFC3339Nano), TTL: expires.Unix() + 60,
+		ExpiresAt: expires.UTC().Format(time.RFC3339Nano), TTL: tableTTL(expires),
 	})
 }
 
@@ -493,7 +502,7 @@ func (d *Dynamo) ConsumeChallenge(ctx context.Context, id string, now time.Time)
 		return nil, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
-	if err != nil || !now.Before(exp) {
+	if err != nil || expired(now, exp) {
 		return nil, ErrNotFound
 	}
 	return it.Data, nil
@@ -504,7 +513,7 @@ func (d *Dynamo) PutSession(ctx context.Context, s Session) error {
 		PK: pkSession + s.Hash, SK: skMeta, Type: "session", IP: s.IP, Method: s.Method,
 		VerifiedAt: fmtTime(s.VerifiedAt),
 		CreatedAt:  s.CreatedAt.UTC().Format(time.RFC3339Nano),
-		ExpiresAt:  s.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: s.ExpiresAt.Unix() + 60,
+		ExpiresAt:  s.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: tableTTL(s.ExpiresAt),
 	})
 }
 
@@ -514,7 +523,7 @@ func (d *Dynamo) GetSession(ctx context.Context, hash string, now time.Time) (Se
 		return Session{}, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
-	if err != nil || !now.Before(exp) {
+	if err != nil || expired(now, exp) {
 		return Session{}, ErrNotFound
 	}
 	created, _ := time.Parse(time.RFC3339Nano, it.CreatedAt)
@@ -572,7 +581,7 @@ func (d *Dynamo) RecordFailure(ctx context.Context, key string, now time.Time, w
 	if errors.As(err, &cond) {
 		// No live window: start one at 1.
 		until := now.Add(window).Unix()
-		item, err := attributevalue.MarshalMap(rateItem{PK: pkRate + key, SK: skMeta, Type: "rate", Count: 1, Until: until, TTL: until + 60})
+		item, err := attributevalue.MarshalMap(rateItem{PK: pkRate + key, SK: skMeta, Type: "rate", Count: 1, Until: until, TTL: until + ttlMargin})
 		if err != nil {
 			return 0, err
 		}
@@ -693,7 +702,7 @@ func (d *Dynamo) PutAuthzRequest(ctx context.Context, a AuthzRequest) error {
 	return d.put(ctx, authzItem{
 		PK: pkAuthz + a.ID, SK: skMeta, Type: "authz", ID: a.ID, ClientID: a.ClientID, RedirectURI: a.RedirectURI, State: a.State,
 		Scope: a.Scope, Challenge: a.Challenge, Resource: a.Resource, ServiceID: a.ServiceID, Org: a.Org,
-		ExpiresAt: a.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: a.ExpiresAt.Unix() + 60,
+		ExpiresAt: a.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: tableTTL(a.ExpiresAt),
 	})
 }
 
@@ -703,7 +712,7 @@ func (d *Dynamo) GetAuthzRequest(ctx context.Context, id string, now time.Time) 
 		return AuthzRequest{}, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
-	if err != nil || !now.Before(exp) {
+	if err != nil || expired(now, exp) {
 		return AuthzRequest{}, ErrNotFound
 	}
 	return AuthzRequest{ID: it.ID, ClientID: it.ClientID, RedirectURI: it.RedirectURI, State: it.State, Scope: it.Scope,
@@ -733,7 +742,7 @@ func (d *Dynamo) CreateCode(ctx context.Context, hash string, c Code) error {
 	return d.put(ctx, codeItem{
 		PK: pkCode + hash, SK: skMeta, Type: "code", ClientID: c.ClientID, RedirectURI: c.RedirectURI, Challenge: c.Challenge,
 		Scope: c.Scope, Subject: c.Subject, ServiceID: c.ServiceID, Org: c.Org, OrgRole: c.OrgRole,
-		ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: c.ExpiresAt.Unix() + 60,
+		ExpiresAt: c.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: tableTTL(c.ExpiresAt),
 	})
 }
 
@@ -750,7 +759,7 @@ func (d *Dynamo) ConsumeCode(ctx context.Context, hash string, now time.Time) (C
 		return Code{}, err
 	}
 	exp, err := time.Parse(time.RFC3339Nano, it.ExpiresAt)
-	if err != nil || !now.Before(exp) {
+	if err != nil || expired(now, exp) {
 		return Code{}, ErrNotFound
 	}
 	return Code{ClientID: it.ClientID, RedirectURI: it.RedirectURI, Challenge: it.Challenge, Scope: it.Scope, Subject: it.Subject, ServiceID: it.ServiceID,
@@ -788,7 +797,7 @@ func (d *Dynamo) CreateRefresh(ctx context.Context, t RefreshToken) error {
 		PK: pkRefresh + t.Hash, SK: skMeta, GSI1PK: gsiFamily + t.Family, GSI1SK: pkRefresh + t.Hash, Type: "refresh",
 		Family: t.Family, ClientID: t.ClientID, ServiceID: t.ServiceID, Subject: t.Subject, Scope: t.Scope, Org: t.Org, OrgRole: t.OrgRole,
 		IssuedAt:  t.IssuedAt.UTC().Format(time.RFC3339Nano),
-		ExpiresAt: t.ExpiresAt.UTC().Format(time.RFC3339Nano), Used: false, TTL: t.ExpiresAt.Unix() + 60,
+		ExpiresAt: t.ExpiresAt.UTC().Format(time.RFC3339Nano), Used: false, TTL: tableTTL(t.ExpiresAt),
 	})
 }
 
@@ -816,7 +825,7 @@ func (d *Dynamo) ConsumeRefresh(ctx context.Context, hash string, now time.Time)
 			return RefreshToken{}, false, err
 		}
 		t, err := it.toToken()
-		if err != nil || !now.Before(t.ExpiresAt) {
+		if err != nil || expired(now, t.ExpiresAt) {
 			return RefreshToken{}, false, ErrNotFound
 		}
 		return t, true, nil
@@ -832,7 +841,7 @@ func (d *Dynamo) ConsumeRefresh(ctx context.Context, hash string, now time.Time)
 	if err != nil {
 		return RefreshToken{}, false, err
 	}
-	if !now.Before(t.ExpiresAt) {
+	if expired(now, t.ExpiresAt) {
 		return RefreshToken{}, false, ErrNotFound
 	}
 	return t, false, nil
@@ -1220,7 +1229,7 @@ func (d *Dynamo) TouchSeenIP(ctx context.Context, serviceID, userID, ip string, 
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":t":   &types.AttributeValueMemberS{Value: "seen_ip"},
 			":e":   &types.AttributeValueMemberS{Value: exp.UTC().Format(time.RFC3339Nano)},
-			":ttl": &types.AttributeValueMemberN{Value: strconv.FormatInt(exp.Unix()+60, 10)},
+			":ttl": &types.AttributeValueMemberN{Value: strconv.FormatInt(tableTTL(exp), 10)},
 			":now": &types.AttributeValueMemberS{Value: now.UTC().Format(time.RFC3339Nano)},
 		},
 		ReturnValues: types.ReturnValueAllOld,
@@ -1229,7 +1238,7 @@ func (d *Dynamo) TouchSeenIP(ctx context.Context, serviceID, userID, ip string, 
 		return false, err
 	}
 	if old, ok := out.Attributes["expires_at"].(*types.AttributeValueMemberS); ok {
-		if t, err := time.Parse(time.RFC3339Nano, old.Value); err == nil && now.Before(t) {
+		if t, err := time.Parse(time.RFC3339Nano, old.Value); err == nil && !expired(now, t) {
 			return true, nil
 		}
 	}
@@ -1545,7 +1554,7 @@ func (d *Dynamo) PutOrgInvite(ctx context.Context, inv OrgInvite) error {
 		PK: pkOrg + inv.ServiceID + "#" + inv.OrgID, SK: skInvite + inv.Email,
 		GSI1PK: gsiInvites + inv.ServiceID + "#" + inv.Email, GSI1SK: pkOrg + inv.OrgID,
 		Type: "org_invite", ServiceID: inv.ServiceID, OrgID: inv.OrgID, Email: inv.Email, Role: inv.Role, InvitedBy: inv.InvitedBy,
-		CreatedAt: inv.CreatedAt.UTC().Format(time.RFC3339Nano), ExpiresAt: inv.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: inv.ExpiresAt.Unix() + 60,
+		CreatedAt: inv.CreatedAt.UTC().Format(time.RFC3339Nano), ExpiresAt: inv.ExpiresAt.UTC().Format(time.RFC3339Nano), TTL: tableTTL(inv.ExpiresAt),
 	})
 }
 

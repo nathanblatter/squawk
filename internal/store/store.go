@@ -320,3 +320,9 @@ type Store interface {
 	ConsumeRefresh(ctx context.Context, hash string, now time.Time) (t RefreshToken, reused bool, err error)
 	RevokeRefreshFamily(ctx context.Context, family string) error
 }
+
+// expired is the one expiry rule for every row that carries an expiry
+// (challenges, sessions, failure windows, authorization requests, codes,
+// refresh tokens, seen addresses): a row is gone AT its expiry instant, not
+// only after it.
+func expired(now, expiry time.Time) bool { return !now.Before(expiry) }

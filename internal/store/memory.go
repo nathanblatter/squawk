@@ -190,7 +190,7 @@ func (m *Memory) ConsumeChallenge(_ context.Context, id string, now time.Time) (
 	defer m.mu.Unlock()
 	c, ok := m.chals[id]
 	delete(m.chals, id)
-	if !ok || !now.Before(c.expires) {
+	if !ok || expired(now, c.expires) {
 		return nil, ErrNotFound
 	}
 	return c.data, nil
@@ -207,7 +207,7 @@ func (m *Memory) GetSession(_ context.Context, hash string, now time.Time) (Sess
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s, ok := m.sessions[hash]
-	if !ok || !now.Before(s.ExpiresAt) {
+	if !ok || expired(now, s.ExpiresAt) {
 		return Session{}, ErrNotFound
 	}
 	return s, nil
@@ -224,7 +224,7 @@ func (m *Memory) FailureCount(_ context.Context, key string, now time.Time) (int
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.fails[key]
-	if !ok || !now.Before(c.until) {
+	if !ok || expired(now, c.until) {
 		return 0, nil
 	}
 	return c.count, nil
@@ -234,7 +234,7 @@ func (m *Memory) RecordFailure(_ context.Context, key string, now time.Time, win
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c, ok := m.fails[key]
-	if !ok || !now.Before(c.until) {
+	if !ok || expired(now, c.until) {
 		c = failCounter{count: 0, until: now.Add(window)}
 	}
 	c.count++
@@ -299,7 +299,7 @@ func (m *Memory) GetAuthzRequest(_ context.Context, id string, now time.Time) (A
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a, ok := m.authz[id]
-	if !ok || !now.Before(a.ExpiresAt) {
+	if !ok || expired(now, a.ExpiresAt) {
 		return AuthzRequest{}, ErrNotFound
 	}
 	return a, nil
@@ -324,7 +324,7 @@ func (m *Memory) ConsumeCode(_ context.Context, hash string, now time.Time) (Cod
 	defer m.mu.Unlock()
 	c, ok := m.codes[hash]
 	delete(m.codes, hash)
-	if !ok || !now.Before(c.ExpiresAt) {
+	if !ok || expired(now, c.ExpiresAt) {
 		return Code{}, ErrNotFound
 	}
 	return c, nil
@@ -341,7 +341,7 @@ func (m *Memory) ConsumeRefresh(_ context.Context, hash string, now time.Time) (
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.refresh[hash]
-	if !ok || !now.Before(t.ExpiresAt) {
+	if !ok || expired(now, t.ExpiresAt) {
 		return RefreshToken{}, false, ErrNotFound
 	}
 	if t.Used {
@@ -556,7 +556,7 @@ func (m *Memory) TouchSeenIP(_ context.Context, serviceID, userID, ip string, no
 	k := ukey(serviceID, userID) + "#" + ip
 	exp, ok := m.seen[k]
 	m.seen[k] = now.Add(ttl)
-	return ok && now.Before(exp), nil
+	return ok && !expired(now, exp), nil
 }
 
 func (m *Memory) PutUserPasskey(_ context.Context, p UserPasskey) error {

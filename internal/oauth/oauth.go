@@ -283,7 +283,8 @@ func (s *Server) CompleteForUser(ctx context.Context, authzID string, user store
 		return "", oerr(400, "invalid_request", "login_challenge belongs to another service")
 	}
 	// Membership is checked before the request is consumed: a non-member
-	// gets a clear refusal and the page can let someone else sign in.
+	// gets a clear refusal and the page can let someone else sign in. That
+	// is why this path does not use takeAuthz.
 	orgRole := ""
 	if a.Org != "" {
 		var ok bool
@@ -302,14 +303,39 @@ func (s *Server) CompleteForUser(ctx context.Context, authzID string, user store
 		// The user lacks a role for some requested scope: grant the intersection.
 		granted, _ = core.GrantScope("", intersect(strings.Fields(a.Scope), allowed))
 	}
+	return s.issueCode(ctx, a, "usr:"+user.ID, granted, orgRole, "", ip)
+}
+
+// takeAuthz loads a pending authorization request and consumes it, so it can
+// be finished only once. ErrNotFound when it is unknown or has expired.
+func (s *Server) takeAuthz(ctx context.Context, id string) (store.AuthzRequest, error) {
+	a, err := s.Store.GetAuthzRequest(ctx, id, s.Now())
+	if err != nil {
+		return store.AuthzRequest{}, err
+	}
+	if err := s.Store.DeleteAuthzRequest(ctx, id); err != nil {
+		return store.AuthzRequest{}, err
+	}
+	return a, nil
+}
+
+// issueCode finishes an already consumed authorization request for subject:
+// it stores a one-time code carrying the granted scope and org role, writes
+// the oauth.approve audit entry (via, when set, says where the owner
+// approved) and returns the redirect back to the client.
+func (s *Server) issueCode(ctx context.Context, a store.AuthzRequest, subject, scope, orgRole, via, ip string) (string, error) {
 	code := "nbac_" + secrets.Token()
 	if err := s.Store.CreateCode(ctx, secrets.Hash(code), store.Code{
-		ClientID: a.ClientID, RedirectURI: a.RedirectURI, Challenge: a.Challenge, Scope: granted,
-		Subject: "usr:" + user.ID, ServiceID: a.ServiceID, Org: a.Org, OrgRole: orgRole, ExpiresAt: s.Now().Add(CodeTTL),
+		ClientID: a.ClientID, RedirectURI: a.RedirectURI, Challenge: a.Challenge, Scope: scope,
+		Subject: subject, ServiceID: a.ServiceID, Org: a.Org, OrgRole: orgRole, ExpiresAt: s.Now().Add(CodeTTL),
 	}); err != nil {
 		return "", err
 	}
-	s.audit(ctx, "oauth.approve", "usr:"+user.ID, a.ServiceID, "client="+a.ClientID+" scope="+granted+orgDetail(a.Org, orgRole), ip)
+	detail := "client=" + a.ClientID + " scope=" + scope
+	if via != "" {
+		detail += " via=" + via
+	}
+	s.audit(ctx, "oauth.approve", subject, a.ServiceID, detail+orgDetail(a.Org, orgRole), ip)
 	return RedirectWith(a.RedirectURI, url.Values{"code": {code}, "state": {a.State}})
 }
 
@@ -407,11 +433,8 @@ func (s *Server) CompleteForOwner(ctx context.Context, authzID string, ip string
 }
 
 func (s *Server) completeForOwner(ctx context.Context, id, via, ip string) (string, error) {
-	a, err := s.Store.GetAuthzRequest(ctx, id, s.Now())
+	a, err := s.takeAuthz(ctx, id)
 	if err != nil {
-		return "", err
-	}
-	if err := s.Store.DeleteAuthzRequest(ctx, id); err != nil {
 		return "", err
 	}
 	// The owner is admin of every org in the owner's services.
@@ -419,24 +442,13 @@ func (s *Server) completeForOwner(ctx context.Context, id, via, ip string) (stri
 	if a.Org != "" {
 		orgRole = OrgRoleAdmin
 	}
-	code := "nbac_" + secrets.Token()
-	if err := s.Store.CreateCode(ctx, secrets.Hash(code), store.Code{
-		ClientID: a.ClientID, RedirectURI: a.RedirectURI, Challenge: a.Challenge, Scope: a.Scope,
-		Subject: OwnerSubject, ServiceID: a.ServiceID, Org: a.Org, OrgRole: orgRole, ExpiresAt: s.Now().Add(CodeTTL),
-	}); err != nil {
-		return "", err
-	}
-	s.audit(ctx, "oauth.approve", "owner", a.ServiceID, "client="+a.ClientID+" scope="+a.Scope+" via="+via+orgDetail(a.Org, orgRole), ip)
-	return RedirectWith(a.RedirectURI, url.Values{"code": {code}, "state": {a.State}})
+	return s.issueCode(ctx, a, OwnerSubject, a.Scope, orgRole, via, ip)
 }
 
 // Deny discards a pending request and returns the error redirect.
 func (s *Server) Deny(ctx context.Context, id string, ip string) (string, error) {
-	a, err := s.Store.GetAuthzRequest(ctx, id, s.Now())
+	a, err := s.takeAuthz(ctx, id)
 	if err != nil {
-		return "", err
-	}
-	if err := s.Store.DeleteAuthzRequest(ctx, id); err != nil {
 		return "", err
 	}
 	s.audit(ctx, "oauth.deny", "owner", a.ServiceID, "client="+a.ClientID, ip)

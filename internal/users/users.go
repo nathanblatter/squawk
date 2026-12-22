@@ -560,9 +560,8 @@ func (u *Users) FinishLoginPasskey(ctx context.Context, svc store.Service, chall
 		u.audit(ctx, "user.login_denied", svc.ID, matched.ID, "passkey", ip)
 		return store.User{}, "", ErrCeremony
 	}
-	if matched.Status != "active" {
-		u.audit(ctx, "user.login_denied", svc.ID, matched.ID, "disabled", ip)
-		return store.User{}, "", ErrDisabled
+	if err := u.requireActive(ctx, svc, matched, ip); err != nil {
+		return store.User{}, "", err
 	}
 	if err := u.loginAllowed(ctx, svc, matched, "passkey", ip); err != nil {
 		return store.User{}, "", err

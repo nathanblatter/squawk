@@ -446,11 +446,7 @@ func (s *Server) loginOwnerFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	loc, err := s.OAuth.CompleteForOwner(r.Context(), authzID, clientip.From(r))
-	if errors.Is(err, store.ErrNotFound) {
-		writeJSON(w, 404, map[string]string{"error": "not_found", "detail": "login_challenge expired; start over"})
-		return
-	}
-	if s.oauthFail(w, err) {
+	if s.completeFail(w, err) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"redirect_to": loc, "subject": oauth.OwnerSubject})

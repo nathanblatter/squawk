@@ -28,8 +28,6 @@ import (
 	"github.com/nathanblatter/squawk/internal/oauth"
 	"github.com/nathanblatter/squawk/internal/owner"
 	"github.com/nathanblatter/squawk/internal/ratelimit"
-	"github.com/nathanblatter/squawk/internal/secrets"
-	"github.com/nathanblatter/squawk/internal/signer"
 	"github.com/nathanblatter/squawk/internal/store"
 	"github.com/nathanblatter/squawk/internal/users"
 )
@@ -93,41 +91,14 @@ func build(ctx context.Context, log *slog.Logger) (http.Handler, config.Config, 
 	}
 	st := store.NewDynamo(ddb, cfg.Table)
 
-	ring, err := buildRing(ctx, cfg, kms.NewFromConfig(awsCfg))
+	boot, err := loadStartup(ctx, cfg, log, kms.NewFromConfig(awsCfg), ssm.NewFromConfig(awsCfg))
 	if err != nil {
 		return nil, cfg, err
 	}
-
-	ssmClient := ssm.NewFromConfig(awsCfg)
-	readParam := func(name string) (string, error) {
-		out, err := ssmClient.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(name), WithDecryption: aws.Bool(true)})
-		if err != nil {
-			return "", fmt.Errorf("read ssm %s: %w", name, err)
-		}
-		return aws.ToString(out.Parameter.Value), nil
-	}
-	adminHash := ""
-	switch {
-	case cfg.AdminToken != "":
-		adminHash = secrets.Hash(cfg.AdminToken)
-	case cfg.AdminTokenHashParam != "":
-		if adminHash, err = readParam(cfg.AdminTokenHashParam); err != nil {
-			return nil, cfg, err
-		}
-	}
+	ring, adminHash := boot.ring, boot.adminHash
 	var google *users.Google
-	if cfg.GoogleClientID != "" {
-		secret := cfg.GoogleClientSecret
-		if cfg.GoogleClientSecretParam != "" {
-			if secret, err = readParam(cfg.GoogleClientSecretParam); err != nil {
-				// A missing secret must not take the whole API down; Google login stays off.
-				log.Error("google client secret unavailable; Sign in with Google disabled", "err", err)
-				secret = ""
-			}
-		}
-		if secret != "" {
-			google = users.NewGoogle(cfg.GoogleClientID, secret, cfg.Issuer+"/v1/login/google/callback")
-		}
+	if boot.googleSecret != "" {
+		google = users.NewGoogle(cfg.GoogleClientID, boot.googleSecret, cfg.Issuer+"/v1/login/google/callback")
 	}
 
 	c := core.New(st, ring, cfg.Issuer)
@@ -156,23 +127,4 @@ func build(ctx context.Context, log *slog.Logger) (http.Handler, config.Config, 
 	}
 	srv := &httpapi.Server{Core: c, Owner: own, Limit: lim, OAuth: oauth.New(c), Users: us, Google: google, AdminTokenHash: adminHash, Log: log, Version: version}
 	return srv.Handler(), cfg, nil
-}
-
-func buildRing(ctx context.Context, cfg config.Config, kmsClient *kms.Client) (*signer.Ring, error) {
-	if cfg.LocalSigner {
-		s, err := signer.NewLocal("local-" + time.Now().UTC().Format("20060102T150405"))
-		if err != nil {
-			return nil, err
-		}
-		return signer.NewRing(s)
-	}
-	signers := make([]signer.Signer, 0, len(cfg.SigningKeyIDs))
-	for _, id := range cfg.SigningKeyIDs {
-		s, err := signer.NewKMS(ctx, kmsClient, id)
-		if err != nil {
-			return nil, err
-		}
-		signers = append(signers, s)
-	}
-	return signer.NewRing(signers...)
 }

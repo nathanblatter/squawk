@@ -995,6 +995,35 @@ func TestE2EOwnerSignInOnProduct(t *testing.T) {
 	}
 }
 
+// The owner proves a passkey for a login_challenge that is already spent (a
+// second tab finishing after the first): the assertion is good, there is no
+// authorization left to complete, and the page is told to start over.
+func TestE2EOwnerSignInOnSpentLoginChallenge(t *testing.T) {
+	ts, mem := newServerWithStore(t, e2eIssuer)
+	e2eLogAudit(t, mem)
+	key := e2eOwnerRegister(t, ts)
+	p := e2eNewProduct(t, ts, "finforge", false)
+
+	lc := p.authorize(t, "read")
+	chA, optsA := p.begin(t, "/v1/login/owner/begin", lc)
+	chB, optsB := p.begin(t, "/v1/login/owner/begin", lc)
+	if code, fin := p.finish(t, "/v1/login/owner/finish", chA, key.assert(t, optsA, p.origin)); code != 200 || fin["subject"] != "owner" {
+		t.Fatalf("first tab: %d %v", code, fin)
+	}
+	mark := len(mem.Audit)
+	code, out := p.finish(t, "/v1/login/owner/finish", chB, key.assert(t, optsB, p.origin))
+	if code != 404 || len(out) != 2 || out["error"] != "not_found" || out["detail"] != "login_challenge expired; start over" {
+		t.Fatalf("second tab on a spent login_challenge: %d %v", code, out)
+	}
+	// The passkey was accepted; no code was issued.
+	e2eWantAudit(t, mem, mark, "owner.login actor=owner ip=127.0.0.1 pk=* service=*")
+	// The failure did not cost the owner anything: a fresh challenge works.
+	chID, opts := p.begin(t, "/v1/login/owner/begin", p.authorize(t, "read"))
+	if code, fin := p.finish(t, "/v1/login/owner/finish", chID, key.assert(t, opts, p.origin)); code != 200 || fin["subject"] != "owner" {
+		t.Fatalf("after a spent login_challenge: %d %v", code, fin)
+	}
+}
+
 // ── connector OAuth, approved from a real console session ──────────────────
 
 func TestE2EConnectorOAuthWithPasskeySession(t *testing.T) {
